@@ -1,0 +1,380 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:nodify="clr-namespace:Nodify.Avalonia;assembly=Nodify.Avalonia"
+        xmlns:nodes="clr-namespace:Nodify.Avalonia.Nodes;assembly=Nodify.Avalonia"
+        xmlns:connections="clr-namespace:Nodify.Avalonia.Connections;assembly=Nodify.Avalonia"
+        x:Class="CodeVisor.Desktop.Views.MainWindow"
+        x:CompileBindings="False"
+        Title="CodeVisor"
+        Width="1400"
+        Height="850">
+  <Grid ColumnDefinitions="340, *, 420">
+    <Border Grid.Column="0" Background="#171717" Padding="12">
+      <Grid RowDefinitions="Auto,Auto,*,Auto">
+        <StackPanel Grid.Row="0" Spacing="8">
+          <TextBlock Text="Project" />
+          <TextBox Text="{Binding ProjectName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                   PlaceholderText="Project name" />
+          <Button Content="New Class" Command="{Binding CreateTypeCommand}" />
+        </StackPanel>
+        <ListBox Grid.Row="1"
+                 Height="110"
+                 ItemsSource="{Binding Types}"
+                 SelectedItem="{Binding SelectedType, Mode=TwoWay}">
+          <ListBox.ItemTemplate>
+            <DataTemplate>
+              <TextBlock Text="{Binding Name}" />
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+        <TabControl Grid.Row="2" Margin="0,8,0,8">
+          <TabItem Header="Type">
+            <ScrollViewer>
+              <StackPanel Spacing="8" Margin="8">
+                <TextBlock Text="Class name" />
+                <TextBox Text="{Binding SelectedTypeName, Mode=TwoWay}"
+                         PlaceholderText="Class name" />
+                <TextBlock Text="Namespace" />
+                <TextBox Text="{Binding SelectedTypeNamespace, Mode=TwoWay}"
+                         PlaceholderText="Namespace" />
+                <TextBlock Text="Base type (optional)" />
+                <TextBox Text="{Binding SelectedTypeBaseName, Mode=TwoWay}"
+                         PlaceholderText="Base type" />
+                <Button Content="Apply Type"
+                        Command="{Binding SaveTypeCommand}" />
+                <TextBlock Text="Type for new variables and objects" TextWrapping="Wrap" />
+                <ComboBox ItemsSource="{Binding ValueTypeNames}"
+                          IsEditable="True"
+                          Text="{Binding Canvas.SelectedNodeTypeName, Mode=TwoWay}" />
+              </StackPanel>
+            </ScrollViewer>
+          </TabItem>
+          <TabItem Header="Members">
+            <ScrollViewer>
+              <StackPanel Spacing="8" Margin="8">
+                <StackPanel Orientation="Horizontal" Spacing="4">
+                  <Button Content="+ Field" Command="{Binding AddFieldCommand}" />
+                  <Button Content="+ Property" Command="{Binding AddPropertyCommand}" />
+                  <Button Content="Remove"
+                          Command="{Binding DeleteMemberCommand}" />
+                </StackPanel>
+                <ListBox Height="120"
+                         ItemsSource="{Binding Members}"
+                         SelectedItem="{Binding SelectedMember, Mode=TwoWay}">
+                  <ListBox.ItemTemplate>
+                    <DataTemplate>
+                      <TextBlock Text="{Binding Name}" />
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+                <TextBlock Text="Name" />
+                <TextBox Text="{Binding SelectedMemberName, Mode=TwoWay}" />
+                <TextBlock Text="Type" />
+                <ComboBox ItemsSource="{Binding ValueTypeNames}"
+                          IsEditable="True"
+                          Text="{Binding SelectedMemberTypeName, Mode=TwoWay}" />
+                <TextBlock Text="Kind" />
+                <ComboBox ItemsSource="{Binding MemberKindNames}"
+                          SelectedItem="{Binding SelectedMemberKind, Mode=TwoWay}" />
+                <TextBlock Text="Access" />
+                <ComboBox ItemsSource="{Binding AccessModifierNames}"
+                          SelectedItem="{Binding SelectedMemberAccess, Mode=TwoWay}" />
+                <TextBlock Text="Initializer (optional C# expression)" TextWrapping="Wrap" />
+                <TextBox Text="{Binding SelectedMemberInitializer, Mode=TwoWay}"
+                         PlaceholderText="e.g. 10 or new MyClass()" />
+                <Button Content="Apply Member"
+                        Command="{Binding SaveMemberCommand}" />
+              </StackPanel>
+            </ScrollViewer>
+          </TabItem>
+          <TabItem Header="Methods">
+            <ScrollViewer>
+              <StackPanel Spacing="8" Margin="8">
+                <StackPanel Orientation="Horizontal" Spacing="4">
+                  <Button Content="+ Method" Command="{Binding AddMethodCommand}" />
+                  <Button Content="+ Constructor" Command="{Binding AddConstructorCommand}" />
+                  <Button Content="Remove"
+                          Command="{Binding DeleteMethodCommand}" />
+                </StackPanel>
+                <ListBox Height="110"
+                         ItemsSource="{Binding Methods}"
+                         SelectedItem="{Binding SelectedMethod, Mode=TwoWay}">
+                  <ListBox.ItemTemplate>
+                    <DataTemplate>
+                      <TextBlock Text="{Binding Name}" />
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+                <TextBlock Text="Name" />
+                <TextBox Text="{Binding SelectedMethodName, Mode=TwoWay}" />
+                <TextBlock Text="Return type" />
+                <ComboBox ItemsSource="{Binding MethodReturnTypeNames}"
+                          IsEditable="True"
+                          Text="{Binding SelectedMethodReturnTypeName, Mode=TwoWay}" />
+                <TextBlock Text="Access" />
+                <ComboBox ItemsSource="{Binding AccessModifierNames}"
+                          SelectedItem="{Binding SelectedMethodAccess, Mode=TwoWay}" />
+                <CheckBox Content="Constructor"
+                          IsChecked="{Binding SelectedMethodIsConstructor, Mode=TwoWay}" />
+                <Button Content="Apply Method"
+                        Command="{Binding SaveMethodCommand}" />
+                <TextBlock Text="Parameters" />
+                <StackPanel Orientation="Horizontal" Spacing="4">
+                  <Button Content="+ Parameter" Command="{Binding AddParameterCommand}" />
+                  <Button Content="Remove"
+                          Command="{Binding DeleteParameterCommand}" />
+                </StackPanel>
+                <ListBox Height="80"
+                         ItemsSource="{Binding Parameters}"
+                         SelectedItem="{Binding SelectedParameter, Mode=TwoWay}">
+                  <ListBox.ItemTemplate>
+                    <DataTemplate>
+                      <TextBlock Text="{Binding Name}" />
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+                <TextBlock Text="Parameter name" />
+                <TextBox Text="{Binding SelectedParameterName, Mode=TwoWay}" />
+                <TextBlock Text="Parameter type" />
+                <ComboBox ItemsSource="{Binding ValueTypeNames}"
+                          IsEditable="True"
+                          Text="{Binding SelectedParameterTypeName, Mode=TwoWay}" />
+                <Button Content="Apply Parameter"
+                        Command="{Binding SaveParameterCommand}" />
+              </StackPanel>
+            </ScrollViewer>
+          </TabItem>
+        </TabControl>
+        <StackPanel Grid.Row="3" Spacing="6">
+          <Button Content="Arrange Nodes" Command="{Binding Canvas.ArrangeNodesCommand}" />
+          <TextBlock Text="{Binding StatusMessage}" TextWrapping="Wrap" />
+          <TextBlock Text="{Binding Canvas.StatusMessage}" TextWrapping="Wrap" />
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <Grid Grid.Column="1" RowDefinitions="Auto,*">
+      <Border Grid.Row="0" Background="#202020" Padding="6">
+        <StackPanel Orientation="Horizontal" Spacing="6">
+          <Button Content="Zoom +" Click="ZoomIn_Click" />
+          <Button Content="Zoom -" Click="ZoomOut_Click" />
+          <Button Content="Fit Graph" Click="FitGraph_Click" />
+          <TextBlock Text="Wheel to zoom; middle-drag to pan; Alt-click a wire to disconnect"
+                     VerticalAlignment="Center" />
+        </StackPanel>
+      </Border>
+      <nodify:NodifyEditor x:Name="Editor"
+                         Grid.Row="1"
+                         ItemsSource="{Binding Canvas.Nodes}"
+                         Connections="{Binding Canvas.Edges}"
+                         PendingConnection="{Binding Canvas.PendingConnection}"
+                         ConnectionCompletedCommand="{Binding Canvas.ConnectPortsCommand}"
+                         RemoveConnectionCommand="{Binding Canvas.DeleteConnectionCommand}"
+                         ContextRequested="Editor_ContextRequested"
+                         PointerReleased="Editor_PointerReleased">
+      <nodify:NodifyEditor.ContextMenu>
+        <ContextMenu DataContext="{Binding}">
+          <MenuItem x:Name="AddNodeMenuItem" Header="Add Node">
+            <MenuItem Header="Control Flow">
+              <MenuItem Header="Return"
+                        Command="{Binding Canvas.AddReturnNodeCommand}" />
+              <MenuItem Header="If Branch"
+                        Command="{Binding Canvas.AddIfNodeCommand}" />
+              <MenuItem Header="While Loop"
+                        Command="{Binding Canvas.AddWhileNodeCommand}" />
+              <MenuItem Header="For Each Loop"
+                        Command="{Binding Canvas.AddForEachNodeCommand}" />
+            </MenuItem>
+            <MenuItem Header="Variables">
+              <MenuItem x:Name="DeclareVariableMenuItem" Header="Declare Variable" />
+              <MenuItem x:Name="CreateListMenuItem" Header="Create List" />
+              <MenuItem Header="Get Variable"
+                        Command="{Binding Canvas.AddGetVariableNodeCommand}" />
+              <MenuItem Header="Set Variable"
+                        Command="{Binding Canvas.AddSetVariableNodeCommand}" />
+            </MenuItem>
+            <MenuItem Header="Literals">
+              <MenuItem Header="Integer"
+                        Command="{Binding Canvas.AddIntLiteralNodeCommand}" />
+              <MenuItem Header="Float"
+                        Command="{Binding Canvas.AddFloatLiteralNodeCommand}" />
+              <MenuItem Header="Boolean"
+                        Command="{Binding Canvas.AddBoolLiteralNodeCommand}" />
+              <MenuItem Header="String"
+                        Command="{Binding Canvas.AddStringLiteralNodeCommand}" />
+            </MenuItem>
+            <MenuItem Header="Operators">
+              <MenuItem Header="Arithmetic">
+                <MenuItem Header="Add"
+                          Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                          CommandParameter="Add" />
+                <MenuItem Header="Subtract"
+                          Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                          CommandParameter="Subtract" />
+                <MenuItem Header="Multiply"
+                          Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                          CommandParameter="Multiply" />
+                <MenuItem Header="Divide"
+                          Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                          CommandParameter="Divide" />
+              </MenuItem>
+              <MenuItem Header="Comparison">
+                <MenuItem Header="Equal"
+                          Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                          CommandParameter="Equal" />
+                <MenuItem Header="Not Equal"
+                          Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                          CommandParameter="NotEqual" />
+                <MenuItem Header="Less Than"
+                          Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                          CommandParameter="LessThan" />
+                <MenuItem Header="Greater Than"
+                          Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                          CommandParameter="GreaterThan" />
+                <MenuItem Header="Less Or Equal"
+                          Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                          CommandParameter="LessOrEqual" />
+                <MenuItem Header="Greater Or Equal"
+                          Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                          CommandParameter="GreaterOrEqual" />
+              </MenuItem>
+              <MenuItem Header="Logical">
+                <MenuItem Header="And"
+                          Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                          CommandParameter="And" />
+                <MenuItem Header="Or"
+                          Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                          CommandParameter="Or" />
+              </MenuItem>
+            </MenuItem>
+            <MenuItem Header="Objects and Members">
+              <MenuItem Header="Construct Object"
+                        Command="{Binding Canvas.AddConstructObjectNodeCommand}" />
+              <MenuItem Header="Invoke Method"
+                        Command="{Binding Canvas.AddInvokeMethodNodeCommand}" />
+              <MenuItem Header="Member Access"
+                        Command="{Binding Canvas.AddMemberAccessNodeCommand}" />
+              <MenuItem Header="Set Member"
+                        Command="{Binding Canvas.AddSetMemberNodeCommand}" />
+            </MenuItem>
+            <MenuItem Header="Advanced">
+              <MenuItem Header="C# Statement"
+                        Command="{Binding Canvas.AddRawStatementNodeCommand}" />
+              <MenuItem Header="C# Expression"
+                        Command="{Binding Canvas.AddRawExpressionNodeCommand}" />
+            </MenuItem>
+          </MenuItem>
+          <MenuItem x:Name="DeleteNodeMenuItem"
+                    Header="Delete Node"
+                    Command="{Binding Canvas.DeleteNodeCommand}"
+                    IsVisible="False" />
+        </ContextMenu>
+      </nodify:NodifyEditor.ContextMenu>
+
+      <nodify:NodifyEditor.ItemTemplate>
+        <DataTemplate>
+          <nodes:Node Header="{Binding Title}"
+                      Input="{Binding Inputs}"
+                      Output="{Binding Outputs}">
+            <nodes:Node.Content>
+              <StackPanel Spacing="4">
+                <TextBox Text="{Binding LiteralValue, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                         IsVisible="{Binding IsLiteral}"
+                         Width="150"
+                         PlaceholderText="Literal value"
+                         ToolTip.Tip="Edit the literal value" />
+                <TextBox Text="{Binding SettingValue, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                         IsVisible="{Binding HasSettingEditor}"
+                         Width="150"
+                         AcceptsReturn="True"
+                         TextWrapping="Wrap"
+                         PlaceholderText="{Binding SettingLabel}"
+                         ToolTip.Tip="{Binding SettingLabel}" />
+                <StackPanel Orientation="Horizontal"
+                            Spacing="4"
+                            IsVisible="{Binding IsCollection}">
+                  <TextBlock Text="{Binding CollectionItemCount, StringFormat='Items: {0}'}"
+                             VerticalAlignment="Center" />
+                  <Button Content="+ Item"
+                          Command="{Binding AddCollectionItemCommand}" />
+                  <Button Content="- Item"
+                          Command="{Binding RemoveCollectionItemCommand}" />
+                </StackPanel>
+                <TextBlock Text="{Binding DiagnosticMessage}"
+                           IsVisible="{Binding HasDiagnostic}"
+                           Foreground="#F48771"
+                           TextWrapping="Wrap"
+                           MaxWidth="220" />
+              </StackPanel>
+            </nodes:Node.Content>
+            <nodes:Node.InputConnectorTemplate>
+              <DataTemplate>
+                <nodes:NodeInput Header="{Binding Name}"
+                                 Anchor="{Binding Anchor, Mode=OneWayToSource}"
+                                 IsConnected="{Binding IsConnected}" />
+              </DataTemplate>
+            </nodes:Node.InputConnectorTemplate>
+            <nodes:Node.OutputConnectorTemplate>
+              <DataTemplate>
+                <nodes:NodeOutput Header="{Binding Name}"
+                                  Anchor="{Binding Anchor, Mode=OneWayToSource}"
+                                  IsConnected="{Binding IsConnected}" />
+              </DataTemplate>
+            </nodes:Node.OutputConnectorTemplate>
+          </nodes:Node>
+        </DataTemplate>
+      </nodify:NodifyEditor.ItemTemplate>
+
+      <nodify:NodifyEditor.ItemContainerTheme>
+        <ControlTheme TargetType="nodify:ItemContainer"
+                      BasedOn="{StaticResource {x:Type nodify:ItemContainer}}">
+          <Setter Property="Location" Value="{Binding Location, Mode=TwoWay}" />
+          <Setter Property="HasCustomContextMenu" Value="True" />
+        </ControlTheme>
+      </nodify:NodifyEditor.ItemContainerTheme>
+
+      <nodify:NodifyEditor.ConnectionTemplate>
+        <DataTemplate>
+          <connections:Connection Source="{Binding Source.Anchor}"
+                                  Target="{Binding Target.Anchor}"
+                                  connections:BaseConnection.IsSelectable="True" />
+        </DataTemplate>
+      </nodify:NodifyEditor.ConnectionTemplate>
+
+      <nodify:NodifyEditor.PendingConnectionTemplate>
+        <DataTemplate>
+          <connections:PendingConnection AllowOnlyConnectors="True"
+                                        EnablePreview="True" />
+        </DataTemplate>
+      </nodify:NodifyEditor.PendingConnectionTemplate>
+      </nodify:NodifyEditor>
+    </Grid>
+
+    <TabControl Grid.Column="2" Background="#1E1E1E">
+      <TabItem Header="Preview">
+        <TextBox IsReadOnly="True"
+                 FontFamily="Cascadia Code, Consolas, monospace"
+                 Text="{Binding Canvas.GeneratedCSharpPreview}" />
+      </TabItem>
+      <TabItem Header="{Binding Canvas.DiagnosticSummary}">
+        <ScrollViewer Padding="12">
+          <ItemsControl ItemsSource="{Binding Canvas.Diagnostics}">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate>
+                <Border Background="#282828" Padding="8" Margin="0,0,0,8">
+                  <StackPanel Spacing="4">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                      <TextBlock Text="{Binding Severity}" FontWeight="Bold" />
+                      <TextBlock Text="{Binding Code}" />
+                    </StackPanel>
+                    <TextBlock Text="{Binding Message}" TextWrapping="Wrap" />
+                  </StackPanel>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+        </ScrollViewer>
+      </TabItem>
+    </TabControl>
+  </Grid>
+</Window>
