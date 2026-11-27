@@ -4,12 +4,25 @@
         xmlns:nodes="clr-namespace:Nodify.Avalonia.Nodes;assembly=Nodify.Avalonia"
         xmlns:connections="clr-namespace:Nodify.Avalonia.Connections;assembly=Nodify.Avalonia"
         x:Class="CodeVisor.Desktop.Views.MainWindow"
+        Icon="/Assets/CodeVisor.ico"
         x:CompileBindings="False"
         Title="CodeVisor"
         Width="1400"
         Height="850">
   <Grid ColumnDefinitions="340, *, 420">
     <Border Grid.Column="0" Background="#171717" Padding="12">
+      <DockPanel>
+      <Menu DockPanel.Dock="Top" Margin="0,0,0,8">
+        <MenuItem Header="_File">
+          <MenuItem Header="_New Project" Click="NewProject_Click" />
+          <MenuItem Header="_Open Project..." Click="OpenProject_Click" />
+          <MenuItem Header="_Save" Click="SaveProject_Click" />
+          <MenuItem Header="Save _As..." Click="SaveProjectAs_Click" />
+          <Separator />
+          <MenuItem Header="Export Generated _C#" Click="ExportSource_Click" />
+          <MenuItem Header="Build _DLL..." Click="BuildDll_Click" />
+        </MenuItem>
+      </Menu>
       <Grid RowDefinitions="Auto,Auto,*,Auto">
         <StackPanel Grid.Row="0" Spacing="8">
           <TextBlock Text="Project" />
@@ -151,6 +164,7 @@
           <TextBlock Text="{Binding Canvas.StatusMessage}" TextWrapping="Wrap" />
         </StackPanel>
       </Grid>
+      </DockPanel>
     </Border>
 
     <Grid Grid.Column="1" RowDefinitions="Auto,*">
@@ -184,10 +198,21 @@
                         Command="{Binding Canvas.AddWhileNodeCommand}" />
               <MenuItem Header="For Each Loop"
                         Command="{Binding Canvas.AddForEachNodeCommand}" />
+              <MenuItem Header="For Loop"
+                        Command="{Binding Canvas.AddForLoopNodeCommand}" />
+              <MenuItem Header="Do While Loop"
+                        Command="{Binding Canvas.AddDoWhileNodeCommand}" />
+              <MenuItem Header="Break"
+                        Command="{Binding Canvas.AddBreakNodeCommand}" />
+              <MenuItem Header="Continue"
+                        Command="{Binding Canvas.AddContinueNodeCommand}" />
+              <MenuItem Header="Throw"
+                        Command="{Binding Canvas.AddThrowNodeCommand}" />
             </MenuItem>
             <MenuItem Header="Variables">
               <MenuItem x:Name="DeclareVariableMenuItem" Header="Declare Variable" />
               <MenuItem x:Name="CreateListMenuItem" Header="Create List" />
+              <MenuItem x:Name="CreateArrayMenuItem" Header="Create Array" />
               <MenuItem Header="Get Variable"
                         Command="{Binding Canvas.AddGetVariableNodeCommand}" />
               <MenuItem Header="Set Variable"
@@ -246,6 +271,36 @@
                           Command="{Binding Canvas.AddBinaryOperatorCommand}"
                           CommandParameter="Or" />
               </MenuItem>
+              <MenuItem Header="Unary">
+                <MenuItem Header="Not (!)"
+                          Command="{Binding Canvas.AddUnaryOperatorCommand}"
+                          CommandParameter="Not" />
+                <MenuItem Header="Negate (-)"
+                          Command="{Binding Canvas.AddUnaryOperatorCommand}"
+                          CommandParameter="Negate" />
+                <MenuItem Header="Positive (+)"
+                          Command="{Binding Canvas.AddUnaryOperatorCommand}"
+                          CommandParameter="Positive" />
+                <MenuItem Header="Complement (~)"
+                          Command="{Binding Canvas.AddUnaryOperatorCommand}"
+                          CommandParameter="Complement" />
+                <MenuItem Header="Pre-Increment"
+                          Command="{Binding Canvas.AddUnaryOperatorCommand}"
+                          CommandParameter="PreIncrement" />
+                <MenuItem Header="Pre-Decrement"
+                          Command="{Binding Canvas.AddUnaryOperatorCommand}"
+                          CommandParameter="PreDecrement" />
+                <MenuItem Header="Post-Increment"
+                          Command="{Binding Canvas.AddUnaryOperatorCommand}"
+                          CommandParameter="PostIncrement" />
+                <MenuItem Header="Post-Decrement"
+                          Command="{Binding Canvas.AddUnaryOperatorCommand}"
+                          CommandParameter="PostDecrement" />
+              </MenuItem>
+              <MenuItem Header="Ternary"
+                        Command="{Binding Canvas.AddTernaryNodeCommand}" />
+              <MenuItem Header="Null Coalescing"
+                        Command="{Binding Canvas.AddNullCoalescingNodeCommand}" />
             </MenuItem>
             <MenuItem Header="Objects and Members">
               <MenuItem Header="Construct Object"
@@ -256,6 +311,13 @@
                         Command="{Binding Canvas.AddMemberAccessNodeCommand}" />
               <MenuItem Header="Set Member"
                         Command="{Binding Canvas.AddSetMemberNodeCommand}" />
+              <MenuItem Header="Array Access"
+                        Command="{Binding Canvas.AddArrayAccessNodeCommand}" />
+              <MenuItem x:Name="CastMenuItem" Header="Cast" />
+              <MenuItem Header="Collection Add"
+                        Command="{Binding Canvas.AddCollectionAddNodeCommand}" />
+              <MenuItem Header="Collection Remove"
+                        Command="{Binding Canvas.AddCollectionRemoveNodeCommand}" />
             </MenuItem>
             <MenuItem Header="Advanced">
               <MenuItem Header="C# Statement"
@@ -352,9 +414,19 @@
 
     <TabControl Grid.Column="2" Background="#1E1E1E">
       <TabItem Header="Preview">
-        <TextBox IsReadOnly="True"
-                 FontFamily="Cascadia Code, Consolas, monospace"
-                 Text="{Binding Canvas.GeneratedCSharpPreview}" />
+        <ScrollViewer HorizontalScrollBarVisibility="Auto"
+                      VerticalScrollBarVisibility="Auto">
+          <ItemsControl ItemsSource="{Binding Canvas.PreviewLines}"
+                        Margin="8"
+                        FontFamily="Cascadia Code, Consolas, monospace">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate>
+                <TextBlock Text="{Binding Text}"
+                           Foreground="{Binding Color}" />
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+        </ScrollViewer>
       </TabItem>
       <TabItem Header="{Binding Canvas.DiagnosticSummary}">
         <ScrollViewer Padding="12">

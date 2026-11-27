@@ -104,14 +104,15 @@ C:\CSharp\CodeVisor\bin\Debug\net10.0\runtimes\win-x86\native\libSkiaSharp.dll
 C:\CSharp\CodeVisor\bin\Debug\net10.0\runtimes\win-x86\native\libSkiaSharp.pdb
 C:\CSharp\CodeVisor\obj\Debug\net10.0\CodeVisor.csproj.AssemblyReference.cache
 C:\CSharp\CodeVisor\obj\Debug\net10.0\Avalonia\Resources.Inputs.cache
+C:\CSharp\CodeVisor\obj\Debug\net10.0\Avalonia\resources
 C:\CSharp\CodeVisor\obj\Debug\net10.0\CodeVisor.GeneratedMSBuildEditorConfig.editorconfig
 C:\CSharp\CodeVisor\obj\Debug\net10.0\CodeVisor.AssemblyInfoInputs.cache
 C:\CSharp\CodeVisor\obj\Debug\net10.0\CodeVisor.AssemblyInfo.cs
 C:\CSharp\CodeVisor\obj\Debug\net10.0\CodeVisor.csproj.CoreCompileInputs.cache
+C:\CSharp\CodeVisor\obj\Debug\net10.0\CodeVisor.sourcelink.json
 C:\CSharp\CodeVisor\obj\Debug\net10.0\CodeVisor.csproj.Up2Date
 C:\CSharp\CodeVisor\obj\Debug\net10.0\CodeVisor.dll
 C:\CSharp\CodeVisor\obj\Debug\net10.0\refint\CodeVisor.dll
 C:\CSharp\CodeVisor\obj\Debug\net10.0\CodeVisor.pdb
 C:\CSharp\CodeVisor\obj\Debug\net10.0\CodeVisor.genruntimeconfig.cache
 C:\CSharp\CodeVisor\obj\Debug\net10.0\ref\CodeVisor.dll
-C:\CSharp\CodeVisor\obj\Debug\net10.0\Avalonia\resources

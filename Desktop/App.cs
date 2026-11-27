@@ -3,14 +3,16 @@ using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml.Styling;
 using Avalonia.Themes.Fluent;
 using CodeVisor.Core.Model;
-using CodeVisor.Core.Mutation;
 using CodeVisor.Desktop.ViewModels;
 using CodeVisor.Desktop.Views;
+using CodeVisor.Core.Projects;
 
 namespace CodeVisor.Desktop;
 
 public sealed class App : Application
 {
+    public static ProjectManager Projects { get; } = new();
+
     public override void Initialize()
     {
         Styles.Add(new FluentTheme());
@@ -24,8 +26,8 @@ public sealed class App : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            ScriptProject project = new();
-            desktop.MainWindow = new MainWindow(new ProjectViewModel(project));
+            ProjectViewModel project = Projects.CreateNew();
+            desktop.MainWindow = new MainWindow(project);
         }
 
         base.OnFrameworkInitializationCompleted();

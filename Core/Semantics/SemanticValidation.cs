@@ -37,13 +37,12 @@ public static class RoslynSemanticValidator
             return [];
 
         string[] genericNames = ["List"];
-        string[] availableGenericNames = genericNamespace.GetTypeMembers()
+        string[] availableGenericNames = [.. genericNamespace.GetTypeMembers()
             .Where(type => type.DeclaredAccessibility == Microsoft.CodeAnalysis.Accessibility.Public &&
                            type.Arity == 1 &&
                            genericNames.Contains(type.Name, StringComparer.Ordinal))
             .Select(type => type.Name)
-            .Distinct(StringComparer.Ordinal)
-            .ToArray();
+            .Distinct(StringComparer.Ordinal)];
 
         return elementTypeNames
             .Where(name => !string.IsNullOrWhiteSpace(name) && !name.Contains('<'))
@@ -130,8 +129,6 @@ public static class RoslynSemanticValidator
         var trustedAssemblies = ((string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES"))?
             .Split(Path.PathSeparator) ?? Array.Empty<string>();
 
-        return trustedAssemblies
-            .Select(path => (MetadataReference)MetadataReference.CreateFromFile(path))
-            .ToImmutableArray();
+        return [.. trustedAssemblies.Select(path => (MetadataReference)MetadataReference.CreateFromFile(path))];
     }
 }

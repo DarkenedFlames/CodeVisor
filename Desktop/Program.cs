@@ -1,4 +1,4 @@
-﻿
+
 using Avalonia;
 
 namespace CodeVisor.Desktop;

@@ -1,155 +1,12 @@
 using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using CodeVisor.Core.Build;
+using CodeVisor.Core.Persistence;
 using SyntaxFactory = Microsoft.CodeAnalysis.CSharp.SyntaxFactory;
 using SyntaxFacts = Microsoft.CodeAnalysis.CSharp.SyntaxFacts;
-using SyntaxNode = Microsoft.CodeAnalysis.SyntaxNode;
 
 namespace CodeVisor.Desktop.ViewModels;
-
-public partial class PortViewModel : ObservableObject
-{
-    public NodePort Model { get; }
-    public NodeViewModel Owner { get; }
-
-    [ObservableProperty] private Point _anchor;
-    [ObservableProperty] private bool _isConnected;
-    [ObservableProperty] private string? _errorMessage;
-
-    public string Name => Model.Name;
-    public string DisplayName => $"{Owner.Title}.{Name}";
-    public bool IsExecution => Model.IsExec();
-    public bool IsInput => Model.IsInput();
-
-    public PortViewModel(NodePort model, NodeViewModel owner)
-    {
-        Model = model;
-        Owner = owner;
-    }
-}
-
-public partial class NodeViewModel : ObservableObject
-{
-    private readonly Action<NodeViewModel, string> _literalValueChanged;
-    private readonly Action<NodeViewModel, string> _settingValueChanged;
-    private readonly Action<NodeViewModel> _addCollectionItem;
-    private readonly Action<NodeViewModel> _removeCollectionItem;
-
-    public GraphNode Model { get; }
-    public IRelayCommand<NodeViewModel?> DeleteCommand { get; }
-
-    [ObservableProperty] private Point _location;
-    [ObservableProperty] private string? _diagnosticMessage;
-    [ObservableProperty] private bool _hasError;
-    [ObservableProperty] private bool _hasWarning;
-    [ObservableProperty] private string _literalValue = string.Empty;
-    [ObservableProperty] private string _settingValue = string.Empty;
-
-    public ObservableCollection<PortViewModel> Inputs { get; }
-    public ObservableCollection<PortViewModel> Outputs { get; }
-
-    public string Title => Model.Payload.Title;
-    public bool CanDelete => Model.Payload.CanDelete;
-    public bool IsLiteral => Model.Payload.LiteralType is not null;
-    public bool HasSettingEditor => Model.Payload.SettingLabel is not null;
-    public bool IsCollection => Model.Payload.IsCollection;
-    public int CollectionItemCount => Model.Payload.CollectionItemCount;
-    public string SettingLabel => Model.Payload.SettingLabel ?? string.Empty;
-    public bool HasDiagnostic => HasError || HasWarning;
-
-    public NodeViewModel(
-        GraphNode model,
-        IRelayCommand<NodeViewModel?> deleteCommand,
-        Action<NodeViewModel, string> literalValueChanged,
-        Action<NodeViewModel, string> settingValueChanged,
-        Action<NodeViewModel> addCollectionItem,
-        Action<NodeViewModel> removeCollectionItem)
-    {
-        Model = model;
-        DeleteCommand = deleteCommand;
-        _literalValueChanged = literalValueChanged;
-        _settingValueChanged = settingValueChanged;
-        _addCollectionItem = addCollectionItem;
-        _removeCollectionItem = removeCollectionItem;
-        _location = new Point(model.X, model.Y);
-        _literalValue = model.Payload.LiteralType is not null
-            ? GetLiteralEditorValue(model.Payload)
-            : string.Empty;
-        _settingValue = model.Payload.SettingValue;
-
-        Inputs = new ObservableCollection<PortViewModel>(
-            model.Ports.Where(p => p.IsInput()).Select(p => new PortViewModel(p, this)));
-
-        Outputs = new ObservableCollection<PortViewModel>(
-            model.Ports.Where(p => p.IsOutput()).Select(p => new PortViewModel(p, this)));
-    }
-
-    partial void OnLiteralValueChanged(string value)
-        => _literalValueChanged(this, value);
-
-    partial void OnSettingValueChanged(string value)
-        => _settingValueChanged(this, value);
-
-    partial void OnHasErrorChanged(bool value)
-        => OnPropertyChanged(nameof(HasDiagnostic));
-
-    partial void OnHasWarningChanged(bool value)
-        => OnPropertyChanged(nameof(HasDiagnostic));
-
-    [RelayCommand(CanExecute = nameof(CanAddCollectionItem))]
-    private void AddCollectionItem()
-        => _addCollectionItem(this);
-
-    [RelayCommand(CanExecute = nameof(CanRemoveCollectionItem))]
-    private void RemoveCollectionItem()
-        => _removeCollectionItem(this);
-
-    private bool CanAddCollectionItem() => IsCollection;
-    private bool CanRemoveCollectionItem() => IsCollection && CollectionItemCount > 0;
-
-    public void NotifyPayloadChanged()
-    {
-        OnPropertyChanged(nameof(Title));
-        OnPropertyChanged(nameof(IsLiteral));
-        OnPropertyChanged(nameof(HasSettingEditor));
-        OnPropertyChanged(nameof(IsCollection));
-        OnPropertyChanged(nameof(CollectionItemCount));
-        OnPropertyChanged(nameof(SettingLabel));
-    }
-
-    private static string GetLiteralEditorValue(INodePayload payload)
-    {
-        if (payload.LiteralType == TypeRef.String &&
-            SyntaxFactory.ParseExpression(payload.LiteralRawValue) is LiteralExpressionSyntax stringLiteral)
-        {
-            return stringLiteral.Token.ValueText;
-        }
-
-        return payload.LiteralType == TypeRef.Float
-            ? payload.LiteralRawValue.TrimEnd('f', 'F')
-            : payload.LiteralRawValue;
-    }
-
-    // Sync canvas drag position back to your serializable model
-    partial void OnLocationChanged(Point value)
-    {
-        Model.X = (float)value.X;
-        Model.Y = (float)value.Y;
-    }
-}
-
-public record EdgeViewModel(Guid EdgeId, PortViewModel Source, PortViewModel Target)
-{
-    public string DisplayName => $"{Source.DisplayName} -> {Target.DisplayName}";
-}
-
-internal static class TypeNameValidation
-{
-    public static bool IsValidValueTypeName(string typeName)
-        => !string.IsNullOrWhiteSpace(typeName) &&
-           typeName != "void" &&
-           !SyntaxFactory.ParseTypeName(typeName).ContainsDiagnostics;
-}
 
 public partial class MethodCanvasViewModel : ObservableObject
 {
@@ -159,6 +16,7 @@ public partial class MethodCanvasViewModel : ObservableObject
     public ObservableCollection<NodeViewModel> Nodes { get; } = [];
     public ObservableCollection<EdgeViewModel> Edges { get; } = [];
     public ObservableCollection<GraphDiagnostic> Diagnostics { get; } = [];
+    public ObservableCollection<GeneratedPreviewLine> PreviewLines { get; } = [];
     public object PendingConnection { get; } = new();
     public Point NodeCreationLocation { get; private set; } = new(400, 200);
 
@@ -267,72 +125,64 @@ public partial class MethodCanvasViewModel : ObservableObject
 
     [RelayCommand]
     private void AddReturnNode()
-        => AddNode(NodeFactory.CreateReturn(_graph.ReturnType != TypeRef.Void));
+        => AddNode(GraphNode.Return(_graph.ReturnType != TypeRef.Void));
 
     [RelayCommand]
     private void AddIfNode()
-        => AddNode(NodeFactory.CreateIfBranch());
+        => AddNode(GraphNode.IfBranch());
 
     [RelayCommand]
     private void AddWhileNode()
-        => AddNode(NodeFactory.CreateWhileLoop());
+        => AddNode(GraphNode.WhileLoop());
 
     [RelayCommand]
     private void AddForEachNode()
     {
         if (TryGetSelectedNodeType(out TypeRef type))
-            AddNode(NodeFactory.CreateForEachLoop(type, GetUniqueVariableName()));
+            AddNode(GraphNode.ForEachLoop(type, GetUniqueVariableName()));
     }
 
     [RelayCommand]
     private void AddIntLiteralNode()
-        => AddNode(NodeFactory.CreateLiteral(TypeRef.Int, "0"));
+        => AddNode(GraphNode.Literal(TypeRef.Int, "0"));
 
     [RelayCommand]
     private void AddFloatLiteralNode()
-        => AddNode(NodeFactory.CreateLiteral(TypeRef.Float, "0f"));
+        => AddNode(GraphNode.Literal(TypeRef.Float, "0f"));
 
     [RelayCommand]
     private void AddBoolLiteralNode()
-        => AddNode(NodeFactory.CreateLiteral(TypeRef.Bool, "false"));
+        => AddNode(GraphNode.Literal(TypeRef.Bool, "false"));
 
     [RelayCommand]
     private void AddStringLiteralNode()
-        => AddNode(NodeFactory.CreateLiteral(TypeRef.String, "\"\""));
+        => AddNode(GraphNode.Literal(TypeRef.String, "\"\""));
 
     [RelayCommand]
     private void AddVariableNode(string? typeName)
     {
         if (TryGetSelectedNodeType(out TypeRef type, typeName))
-            AddNode(NodeFactory.CreateDeclareVariable(type, GetUniqueVariableName()));
+            AddNode(GraphNode.DeclareVariable(type, GetUniqueVariableName()));
     }
 
     [RelayCommand]
     private void AddListNode(string? elementTypeName)
     {
         if (TryGetSelectedNodeType(out TypeRef elementType, elementTypeName))
-            AddNode(NodeFactory.CreateListLiteral(elementType));
+            AddNode(GraphNode.ListLiteral(elementType));
     }
 
     [RelayCommand]
     private void AddGetVariableNode()
-        => AddNode(NodeFactory.CreateGetVariable(GetExistingVariableName()));
+        => AddNode(GraphNode.GetVariable(GetExistingVariableName()));
 
     [RelayCommand]
     private void AddSetVariableNode()
-        => AddNode(NodeFactory.CreateSetVariable(GetExistingVariableName()));
+        => AddNode(GraphNode.SetVariable(GetExistingVariableName()));
 
     [RelayCommand]
-    private void AddBinaryOperator(string? operatorName)
-    {
-        if (!Enum.TryParse(operatorName, out BinaryOperatorKind op))
-        {
-            StatusMessage = $"Unknown binary operator '{operatorName}'.";
-            return;
-        }
-
-        AddNode(NodeFactory.CreateBinaryOperator(op));
-    }
+    private void AddBinaryOperator(BinaryOperatorKind op)
+        => AddNode(GraphNode.BinaryOperator(op));
 
     [RelayCommand]
     private void AddConstructObjectNode(string? typeName)
@@ -345,7 +195,7 @@ public partial class MethodCanvasViewModel : ObservableObject
             $"{type.Namespace}.{type.Name}" == targetTypeRef.Name);
         int argumentCount = targetType?.Methods
             .FirstOrDefault(method => method.IsConstructor)?.Parameters.Count ?? 0;
-        AddNode(NodeFactory.CreateConstructObject(targetTypeRef, argumentCount));
+        AddNode(GraphNode.ConstructObject(targetTypeRef, argumentCount));
     }
 
     [RelayCommand]
@@ -356,22 +206,80 @@ public partial class MethodCanvasViewModel : ObservableObject
             : _graph;
         string methodName = method?.Name ?? "ToString";
         int argumentCount = method?.Parameters.Count ?? 0;
-        AddNode(NodeFactory.CreateInvokeMethod(methodName, argCount: argumentCount));
+        AddNode(GraphNode.InvokeMethod(methodName, argCount: argumentCount));
     }
 
     [RelayCommand]
     private void AddMemberAccessNode()
     {
         string memberName = _ownerType.Members.FirstOrDefault()?.Name ?? "Member";
-        AddNode(NodeFactory.CreateMemberAccess(memberName));
+        AddNode(GraphNode.MemberAccess(memberName));
     }
 
     [RelayCommand]
     private void AddSetMemberNode()
     {
         string memberName = _ownerType.Members.FirstOrDefault()?.Name ?? "Member";
-        AddNode(NodeFactory.CreateSetMember(memberName));
+        AddNode(GraphNode.SetMember(memberName));
     }
+
+    [RelayCommand]
+    private void AddDoWhileNode()
+        => AddNode(GraphNode.DoWhileLoop());
+
+    [RelayCommand]
+    private void AddForLoopNode()
+        => AddNode(GraphNode.ForLoop(GetUniqueVariableName()));
+
+    [RelayCommand]
+    private void AddBreakNode()
+        => AddNode(GraphNode.Break());
+
+    [RelayCommand]
+    private void AddContinueNode()
+        => AddNode(GraphNode.Continue());
+
+    [RelayCommand]
+    private void AddThrowNode()
+        => AddNode(GraphNode.Throw());
+
+    [RelayCommand]
+    private void AddUnaryOperator(UnaryOperatorKind op)
+        => AddNode(GraphNode.UnaryOperator(op));
+
+    [RelayCommand]
+    private void AddTernaryNode()
+        => AddNode(GraphNode.Ternary());
+
+    [RelayCommand]
+    private void AddNullCoalescingNode()
+        => AddNode(GraphNode.NullCoalescing());
+
+    [RelayCommand]
+    private void AddCastNode(string? typeName)
+    {
+        if (TryGetSelectedNodeType(out TypeRef targetType, typeName))
+            AddNode(GraphNode.Cast(targetType));
+    }
+
+    [RelayCommand]
+    private void AddArrayNode(string? elementTypeName)
+    {
+        if (TryGetSelectedNodeType(out TypeRef elementType, elementTypeName))
+            AddNode(GraphNode.ArrayLiteral(elementType));
+    }
+
+    [RelayCommand]
+    private void AddArrayAccessNode()
+        => AddNode(GraphNode.ArrayAccess());
+
+    [RelayCommand]
+    private void AddCollectionAddNode()
+        => AddNode(GraphNode.CollectionAdd());
+
+    [RelayCommand]
+    private void AddCollectionRemoveNode()
+        => AddNode(GraphNode.CollectionRemove());
 
     private bool TryGetSelectedNodeType(out TypeRef type, string? requestedTypeName = null)
     {
@@ -390,14 +298,13 @@ public partial class MethodCanvasViewModel : ObservableObject
 
     private void AddCollectionItem(NodeViewModel node)
     {
-        INodePayload payload = node.Model.Payload;
-        if (!payload.IsCollection)
+        if (node.Model.Payload is not ICollectionPayload collection)
             return;
 
-        node.Model.Ports.Add(NodePort.FromKey(
-            payload.CollectionItemPort(payload.CollectionItemCount),
-            isRequired: true));
-        node.Model.Payload = payload.WithCollectionItemCount(payload.CollectionItemCount + 1);
+        if (!_graph.SetCollectionItemCount(
+                node.Model.Id,
+                collection.CollectionItemCount + 1))
+            return;
         RebuildFromModel();
         RunValidationPipeline();
         StatusMessage = "List item input added.";
@@ -405,21 +312,14 @@ public partial class MethodCanvasViewModel : ObservableObject
 
     private void RemoveCollectionItem(NodeViewModel node)
     {
-        INodePayload payload = node.Model.Payload;
-        if (!payload.IsCollection || payload.CollectionItemCount == 0)
+        if (node.Model.Payload is not ICollectionPayload collection ||
+            collection.CollectionItemCount == 0)
             return;
 
-        PortKey itemKey = payload.CollectionItemPort(payload.CollectionItemCount - 1);
-        if (!node.Model.TryGetPort(itemKey, out NodePort? itemPort))
-        {
-            StatusMessage = $"List item input '{itemKey.Name}' could not be found.";
+        if (!_graph.SetCollectionItemCount(
+                node.Model.Id,
+                collection.CollectionItemCount - 1))
             return;
-        }
-
-        _graph.DisconnectPort(itemPort.Id);
-        node.Model.Ports.Remove(itemPort);
-
-        node.Model.Payload = payload.WithCollectionItemCount(payload.CollectionItemCount - 1);
         RebuildFromModel();
         RunValidationPipeline();
         StatusMessage = "Last list item input removed.";
@@ -427,11 +327,11 @@ public partial class MethodCanvasViewModel : ObservableObject
 
     [RelayCommand]
     private void AddRawStatementNode()
-        => AddNode(NodeFactory.CreateRawFallback("// TODO", isStatement: true));
+        => AddNode(GraphNode.RawFallback("// Unsupported C# statement", isStatement: true));
 
     [RelayCommand]
     private void AddRawExpressionNode()
-        => AddNode(NodeFactory.CreateRawFallback("default", isStatement: false));
+        => AddNode(GraphNode.RawFallback("default", isStatement: false));
 
     public void SetNodeCreationLocation(Point location)
         => NodeCreationLocation = location;
@@ -444,11 +344,12 @@ public partial class MethodCanvasViewModel : ObservableObject
         GraphNode? previousNode = FindLastNodeOnExecutionChain();
         _graph.AddNode(newNode);
 
-        NodePort? newExecInput = newNode.Ports.FirstOrDefault(port => port.IsExec() && port.IsInput());
-        if (previousNode?.Payload.ContinuationExecOut is { } outputKey &&
-            previousNode.TryGetPort(outputKey, out var previousExecOutput) &&
+        NodePort? newExecInput = newNode.Ports.FirstOrDefault(port =>
+            port.IsExecution && port.IsInputPort);
+        if ((previousNode?.Payload as IExecutionContinuationPayload)?.ContinuationExecOut is { } outputKey &&
             newExecInput is not null)
         {
+            NodePort previousExecOutput = previousNode.GetPort(outputKey);
             _graph.TryConnect(previousExecOutput.Id, newExecInput.Id, out _);
         }
 
@@ -459,12 +360,11 @@ public partial class MethodCanvasViewModel : ObservableObject
 
     private GraphNode? FindLastNodeOnExecutionChain()
     {
-        if (!_graph.TryGetNode<EntryPayload>(out var current) || current is null)
-            return null;
+        GraphNode current = _graph.Entry;
 
         HashSet<Guid> visited = [current.Id];
-        while (current.Payload.ContinuationExecOut is { } outputKey &&
-               _graph.TryGetTargetNode(current, outputKey, out var next) &&
+        while ((current.Payload as IExecutionContinuationPayload)?.ContinuationExecOut is { } outputKey &&
+               _graph.FindTargetNode(current, outputKey) is { } next &&
                visited.Add(next.Id))
         {
             current = next;
@@ -477,6 +377,7 @@ public partial class MethodCanvasViewModel : ObservableObject
     {
         HashSet<string> existingNames = Nodes
             .Select(node => node.Model.Payload)
+            .OfType<IDeclaredVariablePayload>()
             .Select(payload => payload.DeclaredVariableName)
             .OfType<string>()
             .ToHashSet(StringComparer.Ordinal);
@@ -491,115 +392,43 @@ public partial class MethodCanvasViewModel : ObservableObject
 
     private string GetExistingVariableName()
         => Nodes.Select(node => node.Model.Payload)
+            .OfType<IDeclaredVariablePayload>()
             .Select(payload => payload.DeclaredVariableName)
             .OfType<string>()
             .FirstOrDefault() ?? "value";
 
     private void UpdateLiteralValue(NodeViewModel node, string value)
     {
-        INodePayload payload = node.Model.Payload;
-        if (payload.LiteralType is not TypeRef type)
+        if (!_graph.TrySetLiteralValue(
+                node.Model.Id,
+                value,
+                out string rawLiteral,
+                out string errorMessage))
         {
-            StatusMessage = "The selected node is not a literal.";
+            StatusMessage = errorMessage;
             return;
         }
 
-        if (!TryFormatLiteral(type, value, out string rawLiteral))
-        {
-            StatusMessage = $"'{value}' is not a valid {type} literal.";
-            return;
-        }
-
-        node.Model.Payload = payload.WithLiteralRawValue(rawLiteral);
         node.NotifyPayloadChanged();
         RunValidationPipeline();
-        StatusMessage = $"{type} literal set to {rawLiteral}.";
+        StatusMessage = $"Literal set to {rawLiteral}.";
     }
 
     private void UpdateNodeSetting(NodeViewModel node, string value)
     {
-        INodePayload payload = node.Model.Payload;
-        string setting = payload.SettingKind == NodeSettingKind.CSharpStatement ||
-                         payload.SettingKind == NodeSettingKind.CSharpExpression
-            ? value
-            : value.Trim();
-        bool isValid = payload.SettingKind switch
+        if (!_graph.TrySetNodeSetting(
+                node.Model.Id,
+                value,
+                out string normalizedValue,
+                out string errorMessage))
         {
-            NodeSettingKind.Identifier => SyntaxFacts.IsValidIdentifier(setting),
-            NodeSettingKind.TypeName => TypeNameValidation.IsValidValueTypeName(setting),
-            NodeSettingKind.CSharpStatement => IsValidCode(isStatement: true, setting),
-            NodeSettingKind.CSharpExpression => IsValidCode(isStatement: false, setting),
-            _ => false
-        };
-
-        if (!isValid)
-        {
-            StatusMessage = $"'{value}' is not valid for this node's {node.SettingLabel.ToLowerInvariant()}.";
+            StatusMessage = errorMessage;
             return;
         }
 
-        node.Model.Payload = payload.WithSettingValue(setting);
         node.NotifyPayloadChanged();
         RunValidationPipeline();
-        StatusMessage = $"{node.SettingLabel} updated.";
-    }
-
-    private static bool IsValidCode(bool isStatement, string code)
-    {
-        if (string.IsNullOrWhiteSpace(code))
-            return false;
-
-        SyntaxNode syntax = isStatement
-            ? SyntaxFactory.ParseStatement(code)
-            : SyntaxFactory.ParseExpression(code);
-        return !syntax.IsMissing && !syntax.ContainsDiagnostics;
-    }
-
-    private static bool TryFormatLiteral(TypeRef type, string value, out string rawLiteral)
-    {
-        rawLiteral = string.Empty;
-        if (type == TypeRef.Int)
-        {
-            if (!int.TryParse(value, System.Globalization.NumberStyles.Integer,
-                    System.Globalization.CultureInfo.InvariantCulture, out int intValue))
-                return false;
-
-            rawLiteral = intValue.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            return true;
-        }
-
-        if (type == TypeRef.Float)
-        {
-            if (!float.TryParse(value, System.Globalization.NumberStyles.Float,
-                    System.Globalization.CultureInfo.InvariantCulture, out float floatValue) ||
-                !float.IsFinite(floatValue))
-                return false;
-
-            rawLiteral = floatValue.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + "f";
-            return true;
-        }
-
-        if (type == TypeRef.Bool)
-        {
-            if (!bool.TryParse(value, out bool boolValue))
-                return false;
-
-            rawLiteral = boolValue ? "true" : "false";
-            return true;
-        }
-
-        if (type == TypeRef.String)
-        {
-            rawLiteral = SymbolDisplay.FormatLiteral(value, quote: true);
-            return true;
-        }
-
-        ExpressionSyntax expression = SyntaxFactory.ParseExpression(value);
-        if (expression.IsMissing || expression.ContainsDiagnostics)
-            return false;
-
-        rawLiteral = value;
-        return true;
+        StatusMessage = $"{node.SettingLabel} updated to {normalizedValue}.";
     }
 
     public void RunValidationPipeline()
@@ -624,6 +453,22 @@ public partial class MethodCanvasViewModel : ObservableObject
         else
         {
             GeneratedCSharpPreview = string.Empty;
+        }
+
+        PreviewLines.Clear();
+        foreach (string line in GeneratedCSharpPreview.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            string color = line.TrimStart().StartsWith("//", StringComparison.Ordinal)
+                ? "#6A9955"
+                : line.Contains('"')
+                    ? "#CE9178"
+                    : line.Contains(" public ", StringComparison.Ordinal) ||
+                      line.Contains(" private ", StringComparison.Ordinal) ||
+                      line.Contains(" namespace ", StringComparison.Ordinal) ||
+                      line.TrimStart().StartsWith("using ", StringComparison.Ordinal)
+                        ? "#569CD6"
+                        : "#D4D4D4";
+            PreviewLines.Add(new GeneratedPreviewLine(line, color));
         }
 
         Diagnostics.Clear();
@@ -671,7 +516,7 @@ public partial class MethodCanvasViewModel : ObservableObject
 
 public partial class ProjectViewModel : ObservableObject
 {
-    private readonly ScriptProject _project;
+    private ScriptProject _project;
 
     public ObservableCollection<TypeDefinition> Types { get; }
     public ObservableCollection<MemberDefinition> Members { get; } = [];
@@ -680,8 +525,10 @@ public partial class ProjectViewModel : ObservableObject
     public ObservableCollection<string> ValueTypeNames { get; } = ["int", "float", "bool", "string"];
     public ObservableCollection<string> CollectionElementTypeNames { get; } = ["int", "float", "bool", "string"];
     public ObservableCollection<string> MethodReturnTypeNames { get; } = ["void", "int", "float", "bool", "string"];
-    public IReadOnlyList<string> AccessModifierNames { get; } = Enum.GetNames<AccessModifier>();
-    public IReadOnlyList<string> MemberKindNames { get; } = Enum.GetNames<MemberKind>();
+    public IReadOnlyList<AccessModifier> AccessModifierNames { get; } =
+        [AccessModifier.Public, AccessModifier.Private, AccessModifier.Protected, AccessModifier.Internal];
+    public IReadOnlyList<MemberKind> MemberKindNames { get; } =
+        [MemberKind.Field, MemberKind.AutoProperty];
 
     [ObservableProperty] private string _projectName = string.Empty;
     [ObservableProperty] private TypeDefinition? _selectedType;
@@ -694,16 +541,18 @@ public partial class ProjectViewModel : ObservableObject
     [ObservableProperty] private string _selectedTypeBaseName = string.Empty;
     [ObservableProperty] private string _selectedMemberName = string.Empty;
     [ObservableProperty] private string _selectedMemberTypeName = "int";
-    [ObservableProperty] private string _selectedMemberKind = nameof(MemberKind.Field);
-    [ObservableProperty] private string _selectedMemberAccess = nameof(AccessModifier.Public);
+    [ObservableProperty] private MemberKind _selectedMemberKind = MemberKind.Field;
+    [ObservableProperty] private AccessModifier _selectedMemberAccess = AccessModifier.Public;
     [ObservableProperty] private string _selectedMemberInitializer = string.Empty;
     [ObservableProperty] private string _selectedMethodName = string.Empty;
     [ObservableProperty] private string _selectedMethodReturnTypeName = "void";
-    [ObservableProperty] private string _selectedMethodAccess = nameof(AccessModifier.Public);
+    [ObservableProperty] private AccessModifier _selectedMethodAccess = AccessModifier.Public;
     [ObservableProperty] private bool _selectedMethodIsConstructor;
     [ObservableProperty] private string _selectedParameterName = string.Empty;
     [ObservableProperty] private string _selectedParameterTypeName = "int";
     [ObservableProperty] private string _statusMessage = string.Empty;
+    [ObservableProperty] private string? _projectFilePath;
+    [ObservableProperty] private bool _isDirty;
 
     public ProjectViewModel(ScriptProject project)
     {
@@ -738,7 +587,7 @@ public partial class ProjectViewModel : ObservableObject
         }
 
         if (value.Methods.Count == 0)
-            value.Methods.Add(GraphFactory.CreateMethodGraph("Execute", TypeRef.Void));
+            value.AddMethod(MethodGraph.Create("Execute", TypeRef.Void));
 
         SelectedTypeName = value.Name;
         SelectedTypeNamespace = value.Namespace;
@@ -758,8 +607,8 @@ public partial class ProjectViewModel : ObservableObject
     {
         SelectedMemberName = value?.Name ?? string.Empty;
         SelectedMemberTypeName = value?.Type.Name ?? "int";
-        SelectedMemberKind = value?.Kind.ToString() ?? nameof(MemberKind.Field);
-        SelectedMemberAccess = value?.Access.ToString() ?? nameof(AccessModifier.Public);
+        SelectedMemberKind = value?.Kind ?? MemberKind.Field;
+        SelectedMemberAccess = value?.Access ?? AccessModifier.Public;
         SelectedMemberInitializer = value?.InitializerExpression ?? string.Empty;
     }
 
@@ -769,7 +618,7 @@ public partial class ProjectViewModel : ObservableObject
         SelectedParameter = null;
         SelectedMethodName = value?.Name ?? string.Empty;
         SelectedMethodReturnTypeName = value?.ReturnType.Name ?? "void";
-        SelectedMethodAccess = value?.Access.ToString() ?? nameof(AccessModifier.Public);
+        SelectedMethodAccess = value?.Access ?? AccessModifier.Public;
         SelectedMethodIsConstructor = value?.IsConstructor ?? false;
 
         if (value is null || SelectedType is null)
@@ -801,8 +650,8 @@ public partial class ProjectViewModel : ObservableObject
             name = $"{baseName}{suffix++}";
 
         TypeDefinition type = new() { Name = name };
-        type.Methods.Add(GraphFactory.CreateMethodGraph("Execute", TypeRef.Void));
-        _project.Types.Add(type);
+        type.AddMethod(MethodGraph.Create("Execute", TypeRef.Void));
+        _project.AddType(type);
         Types.Add(type);
         RefreshTypeNames();
         SelectedType = type;
@@ -898,8 +747,7 @@ public partial class ProjectViewModel : ObservableObject
         while (existingNames.Contains(name))
             name = $"{baseName}{suffix++}";
 
-        MemberDefinition member = new() { Name = name, Kind = kind };
-        SelectedType.Members.Add(member);
+        MemberDefinition member = SelectedType.AddMember(kind, name);
         Members.Add(member);
         SelectedMember = member;
         Canvas?.RunValidationPipeline();
@@ -911,7 +759,7 @@ public partial class ProjectViewModel : ObservableObject
         if (SelectedType is null || SelectedMember is null)
             return;
 
-        SelectedType.Members.Remove(SelectedMember);
+        SelectedType.RemoveMember(SelectedMember);
         Members.Remove(SelectedMember);
         SelectedMember = Members.FirstOrDefault();
         Canvas?.RunValidationPipeline();
@@ -928,9 +776,7 @@ public partial class ProjectViewModel : ObservableObject
         }
 
         if (!SyntaxFacts.IsValidIdentifier(SelectedMemberName.Trim()) ||
-            !TypeNameValidation.IsValidValueTypeName(SelectedMemberTypeName) ||
-            !Enum.TryParse(SelectedMemberKind, out MemberKind kind) ||
-            !Enum.TryParse(SelectedMemberAccess, out AccessModifier access))
+            !TypeNameValidation.IsValidValueTypeName(SelectedMemberTypeName))
         {
             StatusMessage = "Enter a valid member name, type, kind, and access modifier.";
             return;
@@ -939,8 +785,8 @@ public partial class ProjectViewModel : ObservableObject
         MemberDefinition member = SelectedMember;
         member.Name = SelectedMemberName.Trim();
         member.Type = new TypeRef(SelectedMemberTypeName);
-        member.Kind = kind;
-        member.Access = access;
+        member.Kind = SelectedMemberKind;
+        member.Access = SelectedMemberAccess;
         member.InitializerExpression = string.IsNullOrWhiteSpace(SelectedMemberInitializer)
             ? null
             : SelectedMemberInitializer.Trim();
@@ -966,8 +812,8 @@ public partial class ProjectViewModel : ObservableObject
         while (SelectedType.Methods.Any(method => !method.IsConstructor && method.Name == name))
             name = $"{baseName}{suffix++}";
 
-        MethodGraph method = GraphFactory.CreateMethodGraph(name, TypeRef.Void);
-        SelectedType.Methods.Add(method);
+        MethodGraph method = MethodGraph.Create(name, TypeRef.Void);
+        SelectedType.AddMethod(method);
         Methods.Add(method);
         SelectedMethod = method;
         StatusMessage = "Method added.";
@@ -982,11 +828,11 @@ public partial class ProjectViewModel : ObservableObject
             return;
         }
 
-        MethodGraph constructor = GraphFactory.CreateMethodGraph(
+        MethodGraph constructor = MethodGraph.Create(
             SelectedType.Name,
             TypeRef.Void,
             isConstructor: true);
-        SelectedType.Methods.Add(constructor);
+        SelectedType.AddMethod(constructor);
         Methods.Add(constructor);
         SelectedMethod = constructor;
         StatusMessage = "Constructor added.";
@@ -1003,7 +849,7 @@ public partial class ProjectViewModel : ObservableObject
             return;
         }
 
-        SelectedType.Methods.Remove(SelectedMethod);
+        SelectedType.RemoveMethod(SelectedMethod);
         Methods.Remove(SelectedMethod);
         SelectedMethod = Methods.FirstOrDefault();
         StatusMessage = "Method removed.";
@@ -1024,7 +870,6 @@ public partial class ProjectViewModel : ObservableObject
         if ((!SelectedMethodIsConstructor && !SyntaxFacts.IsValidIdentifier(name)) ||
             (SelectedMethodReturnTypeName != "void" &&
              !TypeNameValidation.IsValidValueTypeName(SelectedMethodReturnTypeName)) ||
-            !Enum.TryParse(SelectedMethodAccess, out AccessModifier access) ||
             (SelectedMethodIsConstructor && SelectedMethodReturnTypeName != "void"))
         {
             StatusMessage = "Enter a valid method name, return type, and access modifier. Constructors must return void.";
@@ -1034,10 +879,10 @@ public partial class ProjectViewModel : ObservableObject
         TypeRef previousReturnType = method.ReturnType;
         method.Name = SelectedMethodIsConstructor ? SelectedType.Name : name;
         method.ReturnType = new TypeRef(SelectedMethodReturnTypeName);
-        method.Access = access;
+        method.Access = SelectedMethodAccess;
         method.IsConstructor = SelectedMethodIsConstructor;
         if (previousReturnType != method.ReturnType)
-            SynchronizeReturnNodes(method);
+            method.SynchronizeReturnNodes();
         SelectedMethod = null;
         RefreshCollectionItem(Methods, method);
         SelectedMethod = method;
@@ -1063,7 +908,7 @@ public partial class ProjectViewModel : ObservableObject
             name = $"{baseName}{suffix++}";
 
         ParameterDefinition parameter = new() { Name = name };
-        SelectedMethod.Parameters.Add(parameter);
+        SelectedMethod.AddParameter(parameter);
         Parameters.Add(parameter);
         SelectedParameter = parameter;
         Canvas?.RunValidationPipeline();
@@ -1075,7 +920,7 @@ public partial class ProjectViewModel : ObservableObject
         if (SelectedMethod is null || SelectedParameter is null)
             return;
 
-        SelectedMethod.Parameters.Remove(SelectedParameter);
+        SelectedMethod.RemoveParameter(SelectedParameter);
         Parameters.Remove(SelectedParameter);
         SelectedParameter = Parameters.FirstOrDefault();
         Canvas?.RunValidationPipeline();
@@ -1138,15 +983,15 @@ public partial class ProjectViewModel : ObservableObject
                 foreach (ParameterDefinition parameter in method.Parameters)
                     elementTypes.Add(parameter.Type.Name);
                 foreach (GraphNode node in method.Nodes)
-                    foreach (TypeRef referencedType in node.Payload.ReferencedTypes)
-                        elementTypes.Add(referencedType.Name);
+                    if (node.Payload is IReferencedTypePayload referenced)
+                        foreach (TypeRef referencedType in referenced.ReferencedTypes)
+                            elementTypes.Add(referencedType.Name);
             }
         }
 
-        string[] elementTypeNames = elementTypes
+        string[] elementTypeNames = [.. elementTypes
             .Where(TypeNameValidation.IsValidValueTypeName)
-            .OrderBy(name => name, StringComparer.Ordinal)
-            .ToArray();
+            .OrderBy(name => name, StringComparer.Ordinal)];
 
         CollectionElementTypeNames.Clear();
         foreach (string typeName in elementTypeNames)
@@ -1194,28 +1039,10 @@ public partial class ProjectViewModel : ObservableObject
                         parameter.Type = newType;
 
                 foreach (GraphNode node in method.Nodes)
-                    node.Payload = node.Payload.ReplaceTypeReference(oldType, newType);
+                    method.ReplaceNodePayload(
+                        node.Id,
+                        node.Payload.ReplaceTypeReference(oldType, newType));
             }
-        }
-    }
-
-    private static void SynchronizeReturnNodes(MethodGraph method)
-    {
-        bool hasReturnValue = method.ReturnType != TypeRef.Void;
-        foreach (GraphNode node in method.Nodes.Where(node => node.Payload is ReturnPayload))
-        {
-            if (hasReturnValue)
-            {
-                if (!node.Ports.Any(port => port.Matches(ReturnPayload.Value)))
-                    node.Ports.Add(NodePort.FromKey(ReturnPayload.Value, isRequired: true));
-            }
-            else if (node.TryGetPort(ReturnPayload.Value, out NodePort? valuePort))
-            {
-                method.DisconnectPort(valuePort.Id);
-                node.Ports.Remove(valuePort);
-            }
-
-            node.Payload = new ReturnPayload(hasReturnValue);
         }
     }
 
@@ -1224,6 +1051,115 @@ public partial class ProjectViewModel : ObservableObject
         int index = collection.IndexOf(item);
         if (index >= 0)
             collection[index] = item;
+    }
+
+    public void NewProject()
+    {
+        ScriptProject project = new();
+        LoadProject(project);
+        ProjectFilePath = null;
+        StatusMessage = "New project created.";
+    }
+
+    public void LoadProject(ScriptProject project)
+    {
+        _project = project;
+        ProjectName = project.Name;
+        Types.Clear();
+        foreach (TypeDefinition type in project.Types)
+            Types.Add(type);
+        RefreshTypeNames();
+
+        if (Types.Count == 0)
+            CreateType();
+        else
+            SelectedType = Types[0];
+
+        IsDirty = false;
+    }
+
+    public bool OpenProject(string path)
+    {
+        try
+        {
+            ScriptProject project = CodeVisorProjectStore.Load(path);
+            LoadProject(project);
+            ProjectFilePath = path;
+            StatusMessage = $"Opened '{path}'.";
+            return true;
+        }
+        catch (ProjectFileException exception)
+        {
+            StatusMessage = exception.Message;
+            return false;
+        }
+    }
+
+    public bool SaveProject(string? path = null)
+    {
+        string? targetPath = path ?? ProjectFilePath;
+        if (string.IsNullOrWhiteSpace(targetPath))
+        {
+            StatusMessage = "Choose a project file path with Save As.";
+            return false;
+        }
+
+        try
+        {
+            _project.Name = ProjectName;
+            CodeVisorProjectStore.Save(_project, targetPath);
+            ProjectFilePath = targetPath;
+            IsDirty = false;
+            StatusMessage = $"Saved '{targetPath}'.";
+            return true;
+        }
+        catch (ProjectFileException exception)
+        {
+            StatusMessage = exception.Message;
+            return false;
+        }
+    }
+
+    public bool ExportSource(string path)
+    {
+        if (SelectedType is null)
+        {
+            StatusMessage = "Select a type before exporting source.";
+            return false;
+        }
+
+        try
+        {
+            BuildExportService.ExportGeneratedSource(SelectedType, path);
+            StatusMessage = $"Exported generated source to '{path}'.";
+            return true;
+        }
+        catch (IOException exception)
+        {
+            StatusMessage = exception.Message;
+            return false;
+        }
+    }
+
+    public bool BuildDll(string path)
+    {
+        if (SelectedType is null)
+        {
+            StatusMessage = "Select a type before building.";
+            return false;
+        }
+
+        BuildResult result = BuildExportService.BuildDll(SelectedType, path);
+        if (result.Success)
+        {
+            StatusMessage = $"Built DLL '{result.ArtifactPath}'.";
+            return true;
+        }
+
+        StatusMessage = string.Join(
+            Environment.NewLine,
+            result.Diagnostics.Select(diagnostic => diagnostic.ToString()));
+        return false;
     }
 
 }

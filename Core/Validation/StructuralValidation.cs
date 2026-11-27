@@ -25,7 +25,7 @@ public static class StructuralValidator
     ];
 
     public static List<GraphDiagnostic> Validate(MethodGraph graph)
-        => Rules.SelectMany(rule => rule.Validate(graph)).ToList();
+        => [.. Rules.SelectMany(rule => rule.Validate(graph))];
 }
 
 // GRAPH001: Required data inputs must have an incoming wire
@@ -33,10 +33,10 @@ public class RequiredInputConnectedRule : IStructuralRule
 {
     public IEnumerable<GraphDiagnostic> Validate(MethodGraph graph)
     {
-        HashSet<Guid> connectedInputIds = graph.GetConnectedInputPortIds();
+        HashSet<Guid> connectedInputIds = graph.ConnectedInputPortIds;
 
         foreach (GraphNode node in graph.Nodes)
-            foreach (NodePort port in node.GetRequiredInputPorts())
+            foreach (NodePort port in node.RequiredInputPorts)
             {
                 if (connectedInputIds.Contains(port.Id))
                     continue;
@@ -157,8 +157,7 @@ public class UnreachableNodeRule : IStructuralRule
 {
     public IEnumerable<GraphDiagnostic> Validate(MethodGraph graph)
     {
-        if (!graph.TryGetNode<EntryPayload>(out var entry))
-            yield break;
+        GraphNode entry = graph.Entry;
 
         Dictionary<Guid, (Guid NodeId, PortCategory Category)> portLookup = graph.Nodes
             .SelectMany(n => n.Ports.Select(p => (PortId: p.Id, NodeId: n.Id, Category: p.Category)))

@@ -15,7 +15,7 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
 
     public void ConnectData(GraphNode producer, GraphNode consumer, PortKey targetInputKey)
     {
-        PortKey outKey = producer.Payload.PrimaryDataOut
+        PortKey outKey = (producer.Payload as IPrimaryDataOutputPayload)?.PrimaryDataOut
             ?? throw new InvalidOperationException($"{producer.Payload.GetType().Name} has no PrimaryDataOut.");
 
         NodePort srcPort = producer.GetPort(outKey);
@@ -36,7 +36,7 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
             {
                 combined = current;
             }
-            else if (combined.Value.Last.Payload.ContinuationExecOut is { } nextOutKey)
+            else if ((combined.Value.Last.Payload as IExecutionContinuationPayload)?.ContinuationExecOut is { } nextOutKey)
             {
                 ConnectExec(combined.Value.Last, nextOutKey, current.First, PortKey.ExecIn());
                 combined = new StatementChain(combined.Value.First, current.Last);
@@ -59,7 +59,7 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
             case ReturnStatementSyntax ret:
                 {
                     bool hasValue = ret.Expression is not null;
-                    GraphNode node = NodeFactory.CreateReturn(hasValue);
+                    GraphNode node = GraphNode.Return(hasValue);
                     graph.AddNode(node);
 
                     if (ret.Expression is not null)
@@ -78,7 +78,7 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
 
                     foreach (VariableDeclaratorSyntax variable in localDecl.Declaration.Variables)
                     {
-                        GraphNode node = NodeFactory.CreateDeclareVariable(varType, variable.Identifier.Text);
+                        GraphNode node = GraphNode.DeclareVariable(varType, variable.Identifier.Text);
                         graph.AddNode(node);
 
                         if (variable.Initializer is not null)
@@ -91,7 +91,7 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
                         {
                             chain = new StatementChain(node, node);
                         }
-                        else if (chain.Value.Last.Payload.ContinuationExecOut is { } nextOutKey)
+                        else if ((chain.Value.Last.Payload as IExecutionContinuationPayload)?.ContinuationExecOut is { } nextOutKey)
                         {
                             ConnectExec(chain.Value.Last, nextOutKey, node, DeclareVariablePayload.ExecIn);
                             chain = new StatementChain(chain.Value.First, node);
@@ -113,7 +113,7 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
                         ? new TypeRef(memberAccess.Expression.ToString())
                         : null;
 
-                    GraphNode node = NodeFactory.CreateSetMember(memberAccess.Name.Identifier.Text, staticType);
+                    GraphNode node = GraphNode.SetMember(memberAccess.Name.Identifier.Text, staticType);
                     graph.AddNode(node);
 
                     if (!isStatic && memberAccess.Expression is not ThisExpressionSyntax)
@@ -134,7 +134,7 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
                     RawKind: (int)SyntaxKind.SimpleAssignmentExpression
                 } assign && assign.Left is IdentifierNameSyntax targetVar:
                 {
-                    GraphNode node = NodeFactory.CreateSetVariable(targetVar.Identifier.Text);
+                    GraphNode node = GraphNode.SetVariable(targetVar.Identifier.Text);
                     graph.AddNode(node);
 
                     GraphNode rhsNode = ProjectExpression(assign.Right);
@@ -152,7 +152,7 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
 
             case IfStatementSyntax ifStmt:
                 {
-                    GraphNode ifNode = NodeFactory.CreateIfBranch();
+                    GraphNode ifNode = GraphNode.IfBranch();
                     graph.AddNode(ifNode);
 
                     GraphNode condNode = ProjectExpression(ifStmt.Condition);
@@ -172,7 +172,7 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
 
             case WhileStatementSyntax whileStmt:
                 {
-                    GraphNode whileNode = NodeFactory.CreateWhileLoop();
+                    GraphNode whileNode = GraphNode.WhileLoop();
                     graph.AddNode(whileNode);
 
                     GraphNode condNode = ProjectExpression(whileStmt.Condition);
@@ -187,7 +187,7 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
             case ForEachStatementSyntax forEachStmt:
                 {
                     TypeRef elemType = new(forEachStmt.Type.ToString());
-                    GraphNode forEachNode = NodeFactory.CreateForEachLoop(elemType, forEachStmt.Identifier.Text);
+                    GraphNode forEachNode = GraphNode.ForEachLoop(elemType, forEachStmt.Identifier.Text);
                     graph.AddNode(forEachNode);
 
                     GraphNode colNode = ProjectExpression(forEachStmt.Expression);
@@ -199,9 +199,60 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
                     return new StatementChain(forEachNode, forEachNode);
                 }
 
+            case ForStatementSyntax forStmt:
+                {
+                    GraphNode forNode = GraphNode.ForLoop(forStmt.Declaration?.Variables.FirstOrDefault()?.Identifier.Text ?? "i");
+                    graph.AddNode(forNode);
+                    if (forStmt.Condition is not null)
+                    {
+                        GraphNode condition = ProjectExpression(forStmt.Condition);
+                        ConnectData(condition, forNode, ForLoopPayload.Condition);
+                    }
+                    if (ProjectStatement(forStmt.Statement) is { } bodyChain)
+                        ConnectExec(forNode, ForLoopPayload.Body, bodyChain.First, PortKey.ExecIn());
+                    return new StatementChain(forNode, forNode);
+                }
+
+            case DoStatementSyntax doStmt:
+                {
+                    GraphNode doNode = GraphNode.DoWhileLoop();
+                    graph.AddNode(doNode);
+                    if (doStmt.Condition is not null)
+                    {
+                        GraphNode condition = ProjectExpression(doStmt.Condition);
+                        ConnectData(condition, doNode, DoWhileLoopPayload.Condition);
+                    }
+                    if (ProjectStatement(doStmt.Statement) is { } bodyChain)
+                        ConnectExec(doNode, DoWhileLoopPayload.Body, bodyChain.First, PortKey.ExecIn());
+                    return new StatementChain(doNode, doNode);
+                }
+
+            case BreakStatementSyntax:
+                {
+                    GraphNode node = GraphNode.Break();
+                    graph.AddNode(node);
+                    return new StatementChain(node, node);
+                }
+
+            case ContinueStatementSyntax:
+                {
+                    GraphNode node = GraphNode.Continue();
+                    graph.AddNode(node);
+                    return new StatementChain(node, node);
+                }
+
+            case ThrowStatementSyntax throwStmt:
+                {
+                    GraphNode node = GraphNode.Throw();
+                    graph.AddNode(node);
+                    if (throwStmt.Expression is not null)
+                        ConnectData(ProjectExpression(throwStmt.Expression), node, ThrowPayload.Exception);
+                    return new StatementChain(node, node);
+                }
+
             default:
                 {
-                    GraphNode fallback = NodeFactory.CreateRawFallback(stmt.ToString(), isStatement: true);
+                    GraphNode fallback = GraphNode.RawFallback(stmt.ToString(), isStatement: true);
                     graph.AddNode(fallback);
                     return new StatementChain(fallback, fallback);
                 }
@@ -220,26 +271,77 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
                     TypeInfo info = semanticModel.GetTypeInfo(literal);
                     TypeRef type = new(info.Type?.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat) ?? "var");
 
-                    GraphNode node = NodeFactory.CreateLiteral(type, literal.Token.Text);
+                    GraphNode node = GraphNode.Literal(type, literal.Token.Text);
                     graph.AddNode(node);
                     return node;
                 }
 
             case IdentifierNameSyntax identifier:
                 {
-                    GraphNode node = NodeFactory.CreateGetVariable(identifier.Identifier.Text);
+                    GraphNode node = GraphNode.GetVariable(identifier.Identifier.Text);
                     graph.AddNode(node);
                     return node;
                 }
 
             case BinaryExpressionSyntax binary when TryMapBinaryOperator(binary.Kind(), out var op):
                 {
-                    GraphNode node = NodeFactory.CreateBinaryOperator(op);
+                    GraphNode node = GraphNode.BinaryOperator(op);
                     graph.AddNode(node);
 
                     ConnectData(ProjectExpression(binary.Left), node, BinaryOperatorPayload.A);
                     ConnectData(ProjectExpression(binary.Right), node, BinaryOperatorPayload.B);
 
+                    return node;
+                }
+
+            case ConditionalExpressionSyntax conditional:
+                {
+                    GraphNode node = GraphNode.Ternary();
+                    graph.AddNode(node);
+                    ConnectData(ProjectExpression(conditional.Condition), node, TernaryPayload.Condition);
+                    ConnectData(ProjectExpression(conditional.WhenTrue), node, TernaryPayload.TrueValue);
+                    ConnectData(ProjectExpression(conditional.WhenFalse), node, TernaryPayload.FalseValue);
+                    return node;
+                }
+
+            case BinaryExpressionSyntax { RawKind: (int)SyntaxKind.CoalesceExpression } coalesce:
+                {
+                    GraphNode node = GraphNode.NullCoalescing();
+                    graph.AddNode(node);
+                    ConnectData(ProjectExpression(coalesce.Left), node, NullCoalescingPayload.Value);
+                    ConnectData(ProjectExpression(coalesce.Right), node, NullCoalescingPayload.Fallback);
+                    return node;
+                }
+
+            case CastExpressionSyntax cast:
+                {
+                    GraphNode node = GraphNode.Cast(new TypeRef(cast.Type.ToString()));
+                    graph.AddNode(node);
+                    ConnectData(ProjectExpression(cast.Expression), node, CastPayload.Value);
+                    return node;
+                }
+
+            case ElementAccessExpressionSyntax element:
+                {
+                    GraphNode node = GraphNode.ArrayAccess();
+                    graph.AddNode(node);
+                    ConnectData(ProjectExpression(element.Expression), node, ArrayAccessPayload.Array);
+                    if (element.ArgumentList.Arguments.Count > 0)
+                        ConnectData(ProjectExpression(element.ArgumentList.Arguments[0].Expression), node, ArrayAccessPayload.Index);
+                    return node;
+                }
+
+            case ArrayCreationExpressionSyntax arrayCreate:
+                {
+                    TypeRef elementType = new(arrayCreate.Type.ElementType.ToString());
+                    int itemCount = arrayCreate.Initializer?.Expressions.Count ?? 0;
+                    GraphNode node = GraphNode.Create(new ArrayLiteralPayload(elementType, itemCount));
+                    graph.AddNode(node);
+                    if (arrayCreate.Initializer is not null)
+                    {
+                        for (int i = 0; i < itemCount; i++)
+                            ConnectData(ProjectExpression(arrayCreate.Initializer.Expressions[i]), node, ArrayLiteralPayload.Item(i));
+                    }
                     return node;
                 }
 
@@ -256,11 +358,9 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
                     {
                         TypeRef elementType = new(
                             listType.TypeArguments[0].ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat));
-                        GraphNode listNode = NodeFactory.CreateListLiteral(elementType);
                         int itemCount = objCreate.Initializer.Expressions.Count;
-                        listNode.Payload = listNode.Payload.WithCollectionItemCount(itemCount);
-                        for (int i = 0; i < itemCount; i++)
-                            listNode.Ports.Add(NodePort.FromKey(ListLiteralPayload.Item(i), isRequired: true));
+                        GraphNode listNode = GraphNode.Create(
+                            new ListLiteralPayload(elementType, itemCount));
 
                         graph.AddNode(listNode);
                         for (int i = 0; i < itemCount; i++)
@@ -273,7 +373,7 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
                     }
 
                     int argCount = objCreate.ArgumentList?.Arguments.Count ?? 0;
-                    GraphNode node = NodeFactory.CreateConstructObject(new TypeRef(objCreate.Type.ToString()), argCount);
+                    GraphNode node = GraphNode.ConstructObject(new TypeRef(objCreate.Type.ToString()), argCount);
                     graph.AddNode(node);
 
                     if (objCreate.ArgumentList is not null)
@@ -297,7 +397,7 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
                     bool isStatic = symbol?.IsStatic == true;
                     TypeRef? staticType = isStatic ? new TypeRef(memberAccess.Expression.ToString()) : null;
 
-                    GraphNode node = NodeFactory.CreateMemberAccess(memberAccess.Name.Identifier.Text, staticType);
+                    GraphNode node = GraphNode.MemberAccess(memberAccess.Name.Identifier.Text, staticType);
                     graph.AddNode(node);
 
                     if (!isStatic && memberAccess.Expression is not ThisExpressionSyntax)
@@ -308,7 +408,7 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
 
             default:
                 {
-                    GraphNode fallback = NodeFactory.CreateRawFallback(expr.ToString(), isStatement: false);
+                    GraphNode fallback = GraphNode.RawFallback(expr.ToString(), isStatement: false);
                     graph.AddNode(fallback);
                     return fallback;
                 }
@@ -342,7 +442,7 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
                 staticType = new TypeRef(containing.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat));
         }
 
-        GraphNode node = NodeFactory.CreateInvokeMethod(methodName, staticType, argCount);
+        GraphNode node = GraphNode.InvokeMethod(methodName, staticType, argCount);
         graph.AddNode(node);
 
         if (instanceExpr is not null)
@@ -403,9 +503,7 @@ public sealed class CSharpProjector
             references: references ?? GetDefaultReferences(),
             options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
-        List<Diagnostic> errors = compilation.GetDiagnostics()
-            .Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error)
-            .ToList();
+        List<Diagnostic> errors = [.. compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error)];
 
         if (errors.Count > 0)
             return new ProjectionResult(null, errors, []);
@@ -419,7 +517,7 @@ public sealed class CSharpProjector
         foreach (ClassDeclarationSyntax classDecl in root.DescendantNodes().OfType<ClassDeclarationSyntax>())
         {
             TypeDefinition typeDef = ProjectType(classDecl, semanticModel, graphDiagnostics);
-            project.Types.Add(typeDef);
+            project.AddType(typeDef);
         }
 
         return new ProjectionResult(project, [], graphDiagnostics);
@@ -452,27 +550,19 @@ public sealed class CSharpProjector
 
             foreach (VariableDeclaratorSyntax variable in field.Declaration.Variables)
             {
-                typeDef.Members.Add(new MemberDefinition
-                {
-                    Access = access,
-                    Kind = MemberKind.Field,
-                    Type = type,
-                    Name = variable.Identifier.Text,
-                    InitializerExpression = variable.Initializer?.Value.ToString()
-                });
+                MemberDefinition member = typeDef.AddMember(MemberKind.Field, variable.Identifier.Text);
+                member.Access = access;
+                member.Type = type;
+                member.InitializerExpression = variable.Initializer?.Value.ToString();
             }
         }
 
         foreach (PropertyDeclarationSyntax prop in classDecl.Members.OfType<PropertyDeclarationSyntax>())
         {
-            typeDef.Members.Add(new MemberDefinition
-            {
-                Access = MapAccess(prop.Modifiers),
-                Kind = MemberKind.AutoProperty,
-                Type = new TypeRef(prop.Type.ToString()),
-                Name = prop.Identifier.Text,
-                InitializerExpression = prop.Initializer?.Value.ToString()
-            });
+            MemberDefinition member = typeDef.AddMember(MemberKind.AutoProperty, prop.Identifier.Text);
+            member.Access = MapAccess(prop.Modifiers);
+            member.Type = new TypeRef(prop.Type.ToString());
+            member.InitializerExpression = prop.Initializer?.Value.ToString();
         }
 
         foreach (ConstructorDeclarationSyntax ctor in classDecl.Members.OfType<ConstructorDeclarationSyntax>())
@@ -488,7 +578,7 @@ public sealed class CSharpProjector
                 semanticModel: semanticModel);
 
             diagnostics.AddRange(StructuralValidator.Validate(graph));
-            typeDef.Methods.Add(graph);
+            typeDef.AddMethod(graph);
         }
 
         foreach (MethodDeclarationSyntax method in classDecl.Members.OfType<MethodDeclarationSyntax>())
@@ -504,7 +594,7 @@ public sealed class CSharpProjector
                 semanticModel: semanticModel);
 
             diagnostics.AddRange(StructuralValidator.Validate(graph));
-            typeDef.Methods.Add(graph);
+            typeDef.AddMethod(graph);
         }
 
         return typeDef;
@@ -520,11 +610,11 @@ public sealed class CSharpProjector
         ArrowExpressionClauseSyntax? expressionBody,
         SemanticModel semanticModel)
     {
-        MethodGraph graph = GraphFactory.CreateMethodGraph(name, returnType, access, isConstructor);
+        MethodGraph graph = MethodGraph.Create(name, returnType, access, isConstructor);
 
         foreach (ParameterSyntax param in parameters)
         {
-            graph.Parameters.Add(new ParameterDefinition
+            graph.AddParameter(new ParameterDefinition
             {
                 Type = new TypeRef(param.Type?.ToString() ?? "object"),
                 Name = param.Identifier.Text
@@ -532,12 +622,12 @@ public sealed class CSharpProjector
         }
 
         ProjectionContext ctx = new(graph, semanticModel);
-        GraphNode entry = graph.GetNode<EntryPayload>();
+        GraphNode entry = graph.Entry;
 
         if (body is not null)
         {
             if (ctx.ProjectStatements(body.Statements) is { } chain &&
-                entry.Payload.ContinuationExecOut is { } entryOut)
+                (entry.Payload as IExecutionContinuationPayload)?.ContinuationExecOut is { } entryOut)
             {
                 ctx.ConnectExec(entry, entryOut, chain.First, PortKey.ExecIn());
             }
@@ -545,7 +635,7 @@ public sealed class CSharpProjector
         else if (expressionBody is not null)
         {
             bool hasReturn = !isConstructor && returnType != TypeRef.Void;
-            GraphNode retNode = NodeFactory.CreateReturn(hasReturn);
+            GraphNode retNode = GraphNode.Return(hasReturn);
             graph.AddNode(retNode);
 
             if (hasReturn)
@@ -554,7 +644,7 @@ public sealed class CSharpProjector
                 ctx.ConnectData(exprNode, retNode, ReturnPayload.Value);
             }
 
-            if (entry.Payload.ContinuationExecOut is { } entryOut)
+            if ((entry.Payload as IExecutionContinuationPayload)?.ContinuationExecOut is { } entryOut)
                 ctx.ConnectExec(entry, entryOut, retNode, ReturnPayload.ExecIn);
         }
 

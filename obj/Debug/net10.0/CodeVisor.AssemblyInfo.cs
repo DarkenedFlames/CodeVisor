@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("CodeVisor")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+ab14eb81aa06219a0a5371af8203a733d97de01d")]
 [assembly: System.Reflection.AssemblyProductAttribute("CodeVisor")]
 [assembly: System.Reflection.AssemblyTitleAttribute("CodeVisor")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]
