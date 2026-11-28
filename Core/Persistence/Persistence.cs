@@ -61,7 +61,7 @@ public sealed class NodeFileDto
     public Guid Id { get; set; }
     public float X { get; set; }
     public float Y { get; set; }
-    public required INodePayload Payload { get; set; }
+    public JsonElement Payload { get; set; }
     public List<PortFileDto> Ports { get; set; } = [];
 }
 
@@ -126,9 +126,25 @@ public static class CodeVisorProjectStore
         try
         {
             string json = File.ReadAllText(path);
-            CodeVisorProjectFile? dto = JsonSerializer.Deserialize<CodeVisorProjectFile>(json, JsonOptions) ?? throw new ProjectFileException("The project file is empty.");
-            if (dto.SchemaVersion != 1)
-                throw new ProjectFileException($"Unsupported project schema version {dto.SchemaVersion}.");
+            using JsonDocument document = JsonDocument.Parse(json);
+            JsonElement root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                throw new ProjectFileException("The project file root must be a JSON object.");
+
+            int schemaVersion = 0;
+            if (root.TryGetProperty("SchemaVersion", out JsonElement versionElement) ||
+                root.TryGetProperty("schemaVersion", out versionElement))
+            {
+                if (!versionElement.TryGetInt32(out schemaVersion))
+                    throw new ProjectFileException("The project file schema version is invalid.");
+            }
+            if (schemaVersion is not (0 or 1))
+                throw new ProjectFileException($"Unsupported project schema version {schemaVersion}.");
+
+            CodeVisorProjectFile dto = JsonSerializer.Deserialize<CodeVisorProjectFile>(
+                root.GetRawText(),
+                JsonOptions) ?? throw new ProjectFileException("The project file is empty.");
+            ValidateDto(dto);
             return FromDto(dto);
         }
         catch (ProjectFileException)
@@ -142,6 +158,18 @@ public static class CodeVisorProjectStore
         catch (IOException exception)
         {
             throw new ProjectFileException($"Could not read project '{path}'.", exception);
+        }
+        catch (NotSupportedException exception)
+        {
+            throw new ProjectFileException("The project contains an unsupported payload or model format.", exception);
+        }
+        catch (InvalidOperationException exception)
+        {
+            throw new ProjectFileException("The project contains invalid graph or payload state.", exception);
+        }
+        catch (UnauthorizedAccessException exception)
+        {
+            throw new ProjectFileException($"Could not access project '{path}'.", exception);
         }
     }
 
@@ -186,7 +214,7 @@ public static class CodeVisorProjectStore
             Id = node.Id,
             X = node.X,
             Y = node.Y,
-            Payload = node.Payload,
+            Payload = JsonSerializer.SerializeToElement(node.Payload, JsonOptions),
             Ports = [.. node.Ports.Select(port => new PortFileDto
             {
                 Id = port.Id,
@@ -204,6 +232,107 @@ public static class CodeVisorProjectStore
         })]
     };
 
+    private static void ValidateDto(CodeVisorProjectFile dto)
+    {
+        if (string.IsNullOrWhiteSpace(dto.Name))
+            dto.Name = "ImportedProject";
+        dto.Types ??= [];
+        foreach (ProjectTypeFileDto type in dto.Types)
+        {
+            ArgumentNullException.ThrowIfNull(type);
+            type.Members ??= [];
+            type.Methods ??= [];
+            foreach (MethodFileDto method in type.Methods)
+            {
+                ArgumentNullException.ThrowIfNull(method);
+                method.Parameters ??= [];
+                method.Nodes ??= [];
+                method.Edges ??= [];
+                foreach (NodeFileDto node in method.Nodes)
+                {
+                    ArgumentNullException.ThrowIfNull(node);
+                    node.Ports ??= [];
+                }
+            }
+        }
+    }
+
+    private static INodePayload DeserializePayload(JsonElement payload)
+    {
+        if (payload.ValueKind != JsonValueKind.Object)
+            throw new ProjectFileException("A node payload is missing or malformed.");
+
+        string discriminator = payload.TryGetProperty("$type", out JsonElement typeElement)
+            ? typeElement.GetString() ?? string.Empty
+            : payload.TryGetProperty("$discriminator", out typeElement)
+                ? typeElement.GetString() ?? string.Empty
+                : string.Empty;
+
+        return discriminator switch
+        {
+            "entry" => payload.Deserialize<EntryPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The entry payload is malformed."),
+            "return" => payload.Deserialize<ReturnPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The return payload is malformed."),
+            "if" => payload.Deserialize<IfBranchPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The if payload is malformed."),
+            "while" => payload.Deserialize<WhileLoopPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The while payload is malformed."),
+            "foreach" => payload.Deserialize<ForEachLoopPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The foreach payload is malformed."),
+            "declareVar" => payload.Deserialize<DeclareVariablePayload>(JsonOptions)
+                ?? throw new ProjectFileException("The variable payload is malformed."),
+            "getVar" => payload.Deserialize<GetVariablePayload>(JsonOptions)
+                ?? throw new ProjectFileException("The variable payload is malformed."),
+            "setVar" => payload.Deserialize<SetVariablePayload>(JsonOptions)
+                ?? throw new ProjectFileException("The variable payload is malformed."),
+            "literal" => payload.Deserialize<LiteralPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The literal payload is malformed."),
+            "list" => payload.Deserialize<ListLiteralPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The list payload is malformed."),
+            "binaryOp" => payload.Deserialize<BinaryOperatorPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The operator payload is malformed."),
+            "construct" => payload.Deserialize<ConstructObjectPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The construct payload is malformed."),
+            "invoke" => payload.Deserialize<InvokeMethodPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The invoke payload is malformed."),
+            "memberAccess" => payload.Deserialize<MemberAccessPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The member payload is malformed."),
+            "setMember" => payload.Deserialize<SetMemberPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The member payload is malformed."),
+            "unaryOp" => payload.Deserialize<UnaryOperatorPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The unary operator payload is malformed."),
+            "ternary" => payload.Deserialize<TernaryPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The ternary payload is malformed."),
+            "nullCoalesce" => payload.Deserialize<NullCoalescingPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The null-coalescing payload is malformed."),
+            "cast" => payload.Deserialize<CastPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The cast payload is malformed."),
+            "arrayLiteral" => payload.Deserialize<ArrayLiteralPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The array payload is malformed."),
+            "arrayAccess" => payload.Deserialize<ArrayAccessPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The array payload is malformed."),
+            "collectionAdd" => payload.Deserialize<CollectionAddPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The collection payload is malformed."),
+            "collectionRemove" => payload.Deserialize<CollectionRemovePayload>(JsonOptions)
+                ?? throw new ProjectFileException("The collection payload is malformed."),
+            "for" => payload.Deserialize<ForLoopPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The for-loop payload is malformed."),
+            "doWhile" => payload.Deserialize<DoWhileLoopPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The do-while payload is malformed."),
+            "break" => payload.Deserialize<BreakPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The break payload is malformed."),
+            "continue" => payload.Deserialize<ContinuePayload>(JsonOptions)
+                ?? throw new ProjectFileException("The continue payload is malformed."),
+            "throw" => payload.Deserialize<ThrowPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The throw payload is malformed."),
+            "rawCode" => payload.Deserialize<RawCodeFallbackPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The raw-code payload is malformed."),
+            "" => throw new ProjectFileException("A node payload has no type discriminator."),
+            _ => throw new ProjectFileException($"Unsupported payload discriminator '{discriminator}'.")
+        };
+    }
+
     private static ScriptProject FromDto(CodeVisorProjectFile dto)
     {
         ScriptProject project = new()
@@ -211,7 +340,7 @@ public static class CodeVisorProjectStore
             Name = dto.Name,
             Id = dto.ProjectId
         };
-        foreach (ProjectTypeFileDto typeDto in dto.Types)
+        foreach (ProjectTypeFileDto typeDto in dto.Types ?? [])
         {
             TypeDefinition type = new()
             {
@@ -220,7 +349,7 @@ public static class CodeVisorProjectStore
                 Name = typeDto.Name,
                 BaseType = typeDto.BaseType
             };
-            foreach (MemberFileDto memberDto in typeDto.Members)
+            foreach (MemberFileDto memberDto in typeDto.Members ?? [])
             {
                 type.AddMember(memberDto.Kind, memberDto.Name);
                 MemberDefinition member = type.Members[^1];
@@ -229,7 +358,7 @@ public static class CodeVisorProjectStore
                 member.Type = memberDto.Type;
                 member.InitializerExpression = memberDto.InitializerExpression;
             }
-            foreach (MethodFileDto methodDto in typeDto.Methods)
+            foreach (MethodFileDto methodDto in typeDto.Methods ?? [])
             {
                 MethodGraph method = new()
                 {
@@ -239,7 +368,7 @@ public static class CodeVisorProjectStore
                     ReturnType = methodDto.ReturnType,
                     Name = methodDto.Name
                 };
-                foreach (ParameterFileDto parameterDto in methodDto.Parameters)
+                foreach (ParameterFileDto parameterDto in methodDto.Parameters ?? [])
                 {
                     method.AddParameter(new ParameterDefinition
                     {
@@ -248,9 +377,9 @@ public static class CodeVisorProjectStore
                         Name = parameterDto.Name
                     });
                 }
-                foreach (NodeFileDto nodeDto in methodDto.Nodes)
+                foreach (NodeFileDto nodeDto in methodDto.Nodes ?? [])
                 {
-                    GraphNode node = GraphNode.Create(nodeDto.Payload);
+                    GraphNode node = GraphNode.Create(DeserializePayload(nodeDto.Payload));
                     node.Id = nodeDto.Id;
                     node.X = nodeDto.X;
                     node.Y = nodeDto.Y;
@@ -264,7 +393,14 @@ public static class CodeVisorProjectStore
                     }
                     method.AddNode(node);
                 }
-                foreach (EdgeFileDto edgeDto in methodDto.Edges)
+                if (!method.Nodes.Any(node => node.Payload is EntryPayload))
+                {
+                    GraphNode entry = GraphNode.Entry();
+                    entry.X = 80;
+                    entry.Y = 120;
+                    method.AddNode(entry);
+                }
+                foreach (EdgeFileDto edgeDto in methodDto.Edges ?? [])
                 {
                     method.AddEdge(new GraphEdge
                     {

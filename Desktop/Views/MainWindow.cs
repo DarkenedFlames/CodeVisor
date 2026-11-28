@@ -4,6 +4,8 @@ using Avalonia.Interactivity;
 using Nodify.Avalonia;
 using CodeVisor.Desktop.ViewModels;
 using Avalonia.Platform.Storage;
+using CodeVisor.Core.Projection;
+using CommunityToolkit.Mvvm.Input;
 
 namespace CodeVisor.Desktop.Views;
 
@@ -17,6 +19,7 @@ public partial class MainWindow : Window
     public MainWindow(ProjectViewModel projectVm) : this()
     {
         DataContext = projectVm;
+        RefreshProjectMenus();
     }
 
     private void Editor_ContextRequested(object? sender, ContextRequestedEventArgs e)
@@ -108,10 +111,28 @@ public partial class MainWindow : Window
     private void FitGraph_Click(object? sender, RoutedEventArgs e)
         => Editor.FitToScreen();
 
+    private void NodeSettingTextBox_KeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter ||
+            sender is not TextBox { DataContext: NodeViewModel node } ||
+            node.AcceptsReturn)
+            return;
+
+        node.CommitSettingCommand.Execute(null);
+        e.Handled = true;
+    }
+
+    private void NodeSettingTextBox_LostFocus(object? sender, RoutedEventArgs e)
+    {
+        if (sender is TextBox { DataContext: NodeViewModel node })
+            node.CommitSettingCommand.Execute(null);
+    }
+
     private void NewProject_Click(object? sender, RoutedEventArgs e)
     {
-        if (DataContext is ProjectViewModel project)
-            project.NewProject();
+        ProjectViewModel project = App.Projects.CreateNew();
+        DataContext = project;
+        RefreshProjectMenus();
     }
 
     private async void OpenProject_Click(object? sender, RoutedEventArgs e)
@@ -131,7 +152,16 @@ public partial class MainWindow : Window
             ]
         });
         if (files.Count == 1 && files[0].TryGetLocalPath() is { } path)
-            project.OpenProject(path);
+        {
+            ProjectViewModel? opened = App.Projects.Open(path);
+            if (opened is not null)
+            {
+                DataContext = opened;
+                RefreshProjectMenus();
+            }
+            else if (DataContext is ProjectViewModel current)
+                current.StatusMessage = App.Projects.LastError ?? "The project could not be opened.";
+        }
     }
 
     private void SaveProject_Click(object? sender, RoutedEventArgs e)
@@ -205,5 +235,99 @@ public partial class MainWindow : Window
         });
         if (file?.TryGetLocalPath() is { } path)
             project.BuildDll(path);
+    }
+
+    private async void ImportSource_Click(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            IReadOnlyList<IStorageFile> files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = "Import C# Source",
+                AllowMultiple = false,
+                FileTypeFilter =
+                [
+                    new FilePickerFileType("C# Source") { Patterns = ["*.cs"] }
+                ]
+            });
+            IStorageFile? file = files.Count == 1 ? files[0] : null;
+            if (file?.TryGetLocalPath() is not { } path)
+                return;
+
+            string source;
+            source = await File.ReadAllTextAsync(path);
+
+            ProjectionResult result = CSharpProjector.ProjectFromSource(
+                source,
+                Path.GetFileNameWithoutExtension(path));
+            if (result.Project is null)
+            {
+                if (DataContext is ProjectViewModel project)
+                    project.StatusMessage = string.Join(
+                        Environment.NewLine,
+                        result.RoslynErrors.Select(diagnostic => diagnostic.ToString()));
+                return;
+            }
+
+            ProjectViewModel imported = new(result.Project);
+            App.Projects.Add(imported);
+            DataContext = imported;
+            RefreshProjectMenus();
+        }
+        catch (Exception exception)
+        {
+            if (DataContext is ProjectViewModel project)
+                project.StatusMessage =
+                    $"C# import failed safely: {exception.GetType().Name}: {exception.Message}";
+        }
+    }
+
+    private void CloseProject_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not ProjectViewModel project)
+            return;
+
+        if (!App.Projects.Close(project))
+            return;
+
+        ProjectViewModel? active = App.Projects.ActiveProject ?? App.Projects.CreateNew();
+        DataContext = active;
+        RefreshProjectMenus();
+    }
+
+    private void RefreshProjectMenus()
+    {
+        OpenProjectsMenu.Items.Clear();
+        foreach (ProjectViewModel project in App.Projects.Projects)
+        {
+            OpenProjectsMenu.Items.Add(new MenuItem
+            {
+                Header = project.ProjectName,
+                Command = new RelayCommand(() =>
+                {
+                    App.Projects.Select(project);
+                    DataContext = project;
+                    RefreshProjectMenus();
+                })
+            });
+        }
+
+        RecentProjectsMenu.Items.Clear();
+        foreach (string path in App.Projects.RecentPaths)
+        {
+            RecentProjectsMenu.Items.Add(new MenuItem
+            {
+                Header = Path.GetFileName(path),
+                Command = new RelayCommand(() =>
+                {
+                    ProjectViewModel? opened = App.Projects.Open(path);
+                    if (opened is not null)
+                    {
+                        DataContext = opened;
+                        RefreshProjectMenus();
+                    }
+                })
+            });
+        }
     }
 }

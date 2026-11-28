@@ -24,11 +24,6 @@ public enum UnaryOperatorKind
     PreIncrement, PreDecrement, PostIncrement, PostDecrement
 }
 
-public enum NullCheckKind
-{
-    IsNull, IsNotNull
-}
-
 public readonly record struct TypeRef(string Name)
 {
     public static readonly TypeRef Void = new("void");
@@ -36,7 +31,6 @@ public readonly record struct TypeRef(string Name)
     public static readonly TypeRef Float = new("float");
     public static readonly TypeRef Bool = new("bool");
     public static readonly TypeRef String = new("string");
-    public static readonly TypeRef Var = new("var");
 
     public override string ToString() => Name;
 }
@@ -77,13 +71,6 @@ public class ScriptProject
     public Guid Id { get; set; } = Guid.NewGuid();
     public string Name { get; set; } = "NewProject";
     public IReadOnlyList<TypeDefinition> Types => _types;
-    public TypeDefinition CreateType(string name, string namespaceName = "Generated")
-    {
-        TypeDefinition type = new() { Name = name, Namespace = namespaceName };
-        type.AddMethod(MethodGraph.Create("Execute", TypeRef.Void));
-        _types.Add(type);
-        return type;
-    }
     public void AddType(TypeDefinition type) => _types.Add(type);
     public bool RemoveType(TypeDefinition type) => _types.Remove(type);
 }

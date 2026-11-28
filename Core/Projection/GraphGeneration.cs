@@ -36,7 +36,7 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
             {
                 combined = current;
             }
-            else if ((combined.Value.Last.Payload as IExecutionContinuationPayload)?.ContinuationExecOut is { } nextOutKey)
+            else if (combined.Value.Last.Payload is IExecutionContinuationPayload { ContinuationExecOut: { } nextOutKey })
             {
                 ConnectExec(combined.Value.Last, nextOutKey, current.First, PortKey.ExecIn());
                 combined = new StatementChain(combined.Value.First, current.Last);
@@ -91,7 +91,7 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
                         {
                             chain = new StatementChain(node, node);
                         }
-                        else if ((chain.Value.Last.Payload as IExecutionContinuationPayload)?.ContinuationExecOut is { } nextOutKey)
+                        else if (chain.Value.Last.Payload is IExecutionContinuationPayload { ContinuationExecOut: { } nextOutKey })
                         {
                             ConnectExec(chain.Value.Last, nextOutKey, node, DeclareVariablePayload.ExecIn);
                             chain = new StatementChain(chain.Value.First, node);
@@ -480,6 +480,19 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
     }
 }
 
+internal static class CSharpDiagnosticFactory
+{
+    public static Diagnostic Create(string id, string message)
+        => Microsoft.CodeAnalysis.Diagnostic.Create(
+            id,
+            "CodeVisor",
+            message,
+            Microsoft.CodeAnalysis.DiagnosticSeverity.Error,
+            Microsoft.CodeAnalysis.DiagnosticSeverity.Error,
+            isEnabledByDefault: true,
+            warningLevel: 0);
+}
+
 public record ProjectionResult(
     ScriptProject? Project,
     List<Diagnostic> RoslynErrors,
@@ -490,37 +503,59 @@ public record ProjectionResult(
 
 public sealed class CSharpProjector
 {
-    public ProjectionResult ProjectFromSource(
+    public static ProjectionResult ProjectFromSource(
         string sourceCode,
         string projectName = "ImportedProject",
         IEnumerable<MetadataReference>? references = null)
     {
-        SyntaxTree tree = CSharpSyntaxTree.ParseText(sourceCode);
-
-        CSharpCompilation compilation = CSharpCompilation.Create(
-            assemblyName: "CodeVisorProjection",
-            syntaxTrees: [tree],
-            references: references ?? GetDefaultReferences(),
-            options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
-
-        List<Diagnostic> errors = [.. compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error)];
-
-        if (errors.Count > 0)
-            return new ProjectionResult(null, errors, []);
-
-        SemanticModel semanticModel = compilation.GetSemanticModel(tree);
-        CompilationUnitSyntax root = tree.GetCompilationUnitRoot();
-
-        ScriptProject project = new() { Name = projectName };
-        List<GraphDiagnostic> graphDiagnostics = [];
-
-        foreach (ClassDeclarationSyntax classDecl in root.DescendantNodes().OfType<ClassDeclarationSyntax>())
+        try
         {
-            TypeDefinition typeDef = ProjectType(classDecl, semanticModel, graphDiagnostics);
-            project.AddType(typeDef);
-        }
+            if (string.IsNullOrWhiteSpace(sourceCode))
+                return new ProjectionResult(
+                    null,
+                    [CSharpDiagnosticFactory.Create("CSV000", "The source file is empty.")],
+                    []);
 
-        return new ProjectionResult(project, [], graphDiagnostics);
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(sourceCode);
+            CSharpCompilation compilation = CSharpCompilation.Create(
+                assemblyName: "CodeVisorProjection",
+                syntaxTrees: [tree],
+                references: references ?? GetDefaultReferences(),
+                options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+
+            List<Diagnostic> errors = [.. compilation.GetDiagnostics()
+                .Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error)];
+            if (errors.Count > 0)
+                return new ProjectionResult(null, errors, []);
+
+            SemanticModel semanticModel = compilation.GetSemanticModel(tree);
+            CompilationUnitSyntax root = tree.GetCompilationUnitRoot();
+
+            ScriptProject project = new() { Name = projectName };
+            List<GraphDiagnostic> graphDiagnostics = [];
+            ClassDeclarationSyntax[] classes = [.. root.DescendantNodes()
+                .OfType<ClassDeclarationSyntax>()];
+            if (classes.Length == 0)
+                return new ProjectionResult(
+                    null,
+                    [CSharpDiagnosticFactory.Create("CSV001", "No class declarations were found in the source file.")],
+                    []);
+
+            foreach (ClassDeclarationSyntax classDecl in classes)
+            {
+                TypeDefinition typeDef = ProjectType(classDecl, semanticModel, graphDiagnostics);
+                project.AddType(typeDef);
+            }
+
+            return new ProjectionResult(project, [], graphDiagnostics);
+        }
+        catch (Exception exception)
+        {
+            return new ProjectionResult(
+                null,
+                [CSharpDiagnosticFactory.Create("CSV002", $"The source could not be imported: {exception.Message}")],
+                []);
+        }
     }
 
     private static TypeDefinition ProjectType(
@@ -627,7 +662,7 @@ public sealed class CSharpProjector
         if (body is not null)
         {
             if (ctx.ProjectStatements(body.Statements) is { } chain &&
-                (entry.Payload as IExecutionContinuationPayload)?.ContinuationExecOut is { } entryOut)
+                entry.Payload is IExecutionContinuationPayload { ContinuationExecOut: { } entryOut })
             {
                 ctx.ConnectExec(entry, entryOut, chain.First, PortKey.ExecIn());
             }
@@ -644,7 +679,7 @@ public sealed class CSharpProjector
                 ctx.ConnectData(exprNode, retNode, ReturnPayload.Value);
             }
 
-            if ((entry.Payload as IExecutionContinuationPayload)?.ContinuationExecOut is { } entryOut)
+            if (entry.Payload is IExecutionContinuationPayload { ContinuationExecOut: { } entryOut })
                 ctx.ConnectExec(entry, entryOut, retNode, ReturnPayload.ExecIn);
         }
 

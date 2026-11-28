@@ -84,8 +84,6 @@ public static class CodeEmitterRegistry
             if (context.Graph.FindTargetNode(node, ForLoopPayload.Body) is { } body)
                 context.EmitNodeStatement(body);
             context.EndBlock();
-            if (context.Graph.FindTargetNode(node, ForLoopPayload.Completed) is { } completed)
-                context.EmitNodeStatement(completed);
         });
         RegisterStatement<DoWhileLoopPayload>((context, node, payload) =>
         {
@@ -95,8 +93,6 @@ public static class CodeEmitterRegistry
                 context.EmitNodeStatement(body);
             context.EndBlock();
             context.AppendLine($"while ({context.ResolveInputExpression(node, DoWhileLoopPayload.Condition, "false")});");
-            if (context.Graph.FindTargetNode(node, DoWhileLoopPayload.Completed) is { } completed)
-                context.EmitNodeStatement(completed);
         });
         RegisterStatement<BreakPayload>((context, node, payload) => context.AppendLine("break;"));
         RegisterStatement<ContinuePayload>((context, node, payload) => context.AppendLine("continue;"));
@@ -267,8 +263,12 @@ public sealed class EmitContext
         if (length > 0)
             Spans.Add((new TextSpan(start, length), node.Id));
 
-        if (Graph.FindTargetNode(node, PortKey.ExecOut()) is { } next)
+        if (node.Payload is IExecutionContinuationPayload
+            { ContinuationExecOut: { } outputKey } &&
+            Graph.FindTargetNode(node, outputKey) is { } next)
+        {
             EmitNodeStatement(next);
+        }
     }
 
     public void EmitStatement(GraphNode node)
@@ -330,8 +330,6 @@ public sealed class EmitContext
             EmitNodeStatement(body);
         EndBlock();
 
-        if (Graph.FindTargetNode(node, WhileLoopPayload.Completed) is { } completed)
-            EmitNodeStatement(completed);
     }
 
     public void EmitForEachLoop(GraphNode node, ForEachLoopPayload payload)
@@ -344,8 +342,6 @@ public sealed class EmitContext
             EmitNodeStatement(body);
         EndBlock();
 
-        if (Graph.FindTargetNode(node, ForEachLoopPayload.Completed) is { } completed)
-            EmitNodeStatement(completed);
     }
 
     // ==========================================

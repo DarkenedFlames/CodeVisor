@@ -7,7 +7,6 @@ using System.Diagnostics.CodeAnalysis;
 public partial class MethodGraph
 {
     public GraphNode Entry => Nodes.First(node => node.Payload is EntryPayload);
-    public GraphNode GetNode(Guid nodeId) => Nodes.First(node => node.Id == nodeId);
     public NodePort GetPort(Guid portId) =>
         Nodes.SelectMany(node => node.Ports).First(port => port.Id == portId);
     public HashSet<Guid> ConnectedInputPortIds =>
@@ -31,20 +30,21 @@ public partial class MethodGraph
 
     public GraphNode? FindTargetNode(GraphNode source, PortKey outputKey)
     {
-        NodePort port = source.GetPort(outputKey);
+        NodePort? port = source.Ports.FirstOrDefault(candidate => candidate.Matches(outputKey));
+        if (port is null)
+            return null;
         GraphEdge? edge = Edges.FirstOrDefault(candidate => candidate.SourcePortId == port.Id);
         return edge is null ? null : GetOwningNode(edge.TargetPortId);
     }
 
     public GraphNode? FindSourceNode(GraphNode target, PortKey inputKey)
     {
-        NodePort port = target.GetPort(inputKey);
+        NodePort? port = target.Ports.FirstOrDefault(candidate => candidate.Matches(inputKey));
+        if (port is null)
+            return null;
         GraphEdge? edge = Edges.FirstOrDefault(candidate => candidate.TargetPortId == port.Id);
         return edge is null ? null : GetOwningNode(edge.SourcePortId);
     }
-
-    public bool CanConnect(Guid portAId, Guid portBId)
-        => TryNormalizeConnection(portAId, portBId, out _, out _);
 
     public bool TryConnect(
         Guid portAId,
@@ -154,57 +154,173 @@ public partial class MethodGraph
         float dataStepY = 100f)
     {
         GraphNode entry = Entry;
-        HashSet<Guid> positioned = [];
-        float nextBranchY = 0f;
+        Dictionary<Guid, int> executionDepth = [];
+        Dictionary<Guid, int> discoveryOrder = [];
+        int order = 0;
 
-        void LayoutExecChain(GraphNode node, float x, float y)
+        int GetDepth(GraphNode node)
         {
-            if (!positioned.Add(node.Id))
-                return;
-            node.X = x;
-            node.Y = y;
-            LayoutDataInputs(node, x + dataOffsetX, y - 40f);
+            if (executionDepth.TryGetValue(node.Id, out int known))
+                return known;
 
-            List<NodePort> execOuts = [.. node.Ports.Where(port =>
-                port.Category == PortCategory.Execution &&
-                port.Direction == PortDirection.Output)];
-            for (int i = 0; i < execOuts.Count; i++)
+            int deepestChild = -1;
+            foreach (NodePort output in node.Ports.Where(port =>
+                         port.Category == PortCategory.Execution &&
+                         port.Direction == PortDirection.Output))
             {
-                PortKey outKey = new(execOuts[i].Name, PortDirection.Output, PortCategory.Execution);
-                if (FindTargetNode(node, outKey) is not { } next)
+                if (FindTargetNode(node, new PortKey(
+                        output.Name,
+                        PortDirection.Output,
+                        PortCategory.Execution)) is { } child)
+                    deepestChild = Math.Max(deepestChild, GetDepth(child));
+            }
+
+            int depth = deepestChild + 1;
+            executionDepth[node.Id] = depth;
+            discoveryOrder.TryAdd(node.Id, order++);
+            return depth;
+        }
+
+        _ = GetDepth(entry);
+
+        Dictionary<Guid, int> forwardDepth = new() { [entry.Id] = 0 };
+        Queue<GraphNode> queue = new();
+        queue.Enqueue(entry);
+        while (queue.Count > 0)
+        {
+            GraphNode current = queue.Dequeue();
+            int nextDepth = forwardDepth[current.Id] + 1;
+            foreach (NodePort output in current.Ports.Where(port =>
+                         port.Category == PortCategory.Execution &&
+                         port.Direction == PortDirection.Output))
+            {
+                if (FindTargetNode(current, new PortKey(
+                        output.Name,
+                        PortDirection.Output,
+                        PortCategory.Execution)) is not { } next)
                     continue;
-                float branchY = i == 0 ? y : (nextBranchY += branchStepY);
-                LayoutExecChain(next, x + execStepX, branchY);
+
+                if (!forwardDepth.TryGetValue(next.Id, out int knownDepth) ||
+                    nextDepth > knownDepth)
+                {
+                    forwardDepth[next.Id] = nextDepth;
+                    queue.Enqueue(next);
+                }
             }
         }
 
-        void LayoutDataInputs(GraphNode consumer, float x, float startY)
+        HashSet<Guid> reachableExecution = [.. forwardDepth.Keys];
+        foreach (GraphNode node in Nodes)
         {
-            float currentY = startY;
-            foreach (NodePort port in consumer.Ports.Where(port =>
-                         port.Category == PortCategory.Data &&
-                         port.Direction == PortDirection.Input))
-            {
-                PortKey key = new(port.Name, PortDirection.Input, PortCategory.Data);
-                if (FindSourceNode(consumer, key) is not { } source ||
-                    !positioned.Add(source.Id))
-                    continue;
+            if (reachableExecution.Contains(node.Id))
+                continue;
+            forwardDepth[node.Id] = forwardDepth.Values.DefaultIfEmpty(0).Max() + 1;
+        }
 
-                source.X = x;
-                source.Y = currentY;
-                LayoutDataInputs(source, x + dataOffsetX, currentY);
-                currentY += dataStepY;
+        IOrderedEnumerable<IGrouping<int, GraphNode>> depthGroups = Nodes
+            .Where(node => reachableExecution.Contains(node.Id))
+            .GroupBy(node => forwardDepth[node.Id])
+            .OrderBy(group => group.Key);
+
+        Dictionary<Guid, (float X, float Y)> occupied = [];
+        foreach (IGrouping<int, GraphNode> group in depthGroups)
+        {
+            GraphNode[] nodes = [.. group
+                .OrderBy(node => discoveryOrder.GetValueOrDefault(node.Id))
+                .ThenBy(node => node.Id)];
+            float startY = 120f - ((nodes.Length - 1) * branchStepY * 0.5f);
+            for (int i = 0; i < nodes.Length; i++)
+            {
+                GraphNode node = nodes[i];
+                node.X = 80f + group.Key * execStepX;
+                node.Y = startY + i * branchStepY;
+                occupied[node.Id] = (node.X, node.Y);
             }
         }
 
-        LayoutExecChain(entry, 80f, 120f);
+        HashSet<Guid> positionedData = [];
+        foreach (GraphNode consumer in Nodes
+                     .Where(node => reachableExecution.Contains(node.Id))
+                     .OrderBy(node => forwardDepth[node.Id])
+                     .ThenBy(node => discoveryOrder.GetValueOrDefault(node.Id)))
+        {
+            NodePort[] dataInputs = [.. consumer.Ports.Where(port =>
+                port.Category == PortCategory.Data &&
+                port.Direction == PortDirection.Input)];
+            for (int i = 0; i < dataInputs.Length; i++)
+            {
+                PortKey key = new(dataInputs[i].Name, PortDirection.Input, PortCategory.Data);
+                if (FindSourceNode(consumer, key) is not { } source)
+                    continue;
+
+                float targetX = consumer.X + dataOffsetX;
+                float targetY = consumer.Y + (i - (dataInputs.Length - 1) * 0.5f) * dataStepY;
+                if (positionedData.Contains(source.Id))
+                    continue;
+
+                targetY = FindOpenPosition(targetX, targetY, occupied);
+                source.X = targetX;
+                source.Y = targetY;
+                occupied[source.Id] = (source.X, source.Y);
+                positionedData.Add(source.Id);
+
+                LayoutDataDependencies(source, occupied, positionedData, dataOffsetX, dataStepY);
+            }
+        }
+
         float orphanX = 80f;
-        float orphanY = nextBranchY + 320f;
-        foreach (GraphNode orphan in Nodes.Where(node => !positioned.Contains(node.Id)))
+        float orphanY = 120f + reachableExecution.Count * branchStepY;
+        foreach (GraphNode orphan in Nodes
+                     .Where(node => !occupied.ContainsKey(node.Id))
+                     .OrderBy(node => node.Id))
         {
             orphan.X = orphanX;
             orphan.Y = orphanY;
+            occupied[orphan.Id] = (orphan.X, orphan.Y);
             orphanX += execStepX;
+        }
+
+        void LayoutDataDependencies(
+            GraphNode producer,
+            Dictionary<Guid, (float X, float Y)> positions,
+            HashSet<Guid> placed,
+            float horizontalOffset,
+            float verticalStep)
+        {
+            NodePort[] inputs = [.. producer.Ports.Where(port =>
+                port.Category == PortCategory.Data &&
+                port.Direction == PortDirection.Input)];
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                PortKey key = new(inputs[i].Name, PortDirection.Input, PortCategory.Data);
+                if (FindSourceNode(producer, key) is not { } source ||
+                    !placed.Add(source.Id))
+                    continue;
+
+                float x = producer.X + horizontalOffset;
+                float y = producer.Y + (i - (inputs.Length - 1) * 0.5f) * verticalStep;
+                y = FindOpenPosition(x, y, positions);
+                source.X = x;
+                source.Y = y;
+                positions[source.Id] = (source.X, source.Y);
+                LayoutDataDependencies(source, positions, placed, horizontalOffset, verticalStep);
+            }
+        }
+
+        static float FindOpenPosition(
+            float x,
+            float y,
+            IReadOnlyDictionary<Guid, (float X, float Y)> positions)
+        {
+            int attempt = 0;
+            while (positions.Values.Any(position =>
+                       Math.Abs(position.X - x) < 300f &&
+                       Math.Abs(position.Y - y) < 160f))
+            {
+                attempt++;
+                y += attempt % 2 == 0 ? -160f * attempt : 160f * attempt;
+            }
+            return y;
         }
     }
 
@@ -237,6 +353,39 @@ public partial class MethodGraph
         bool hasReturnValue = ReturnType != TypeRef.Void;
         foreach (GraphNode node in Nodes.Where(candidate => candidate.Payload is ReturnPayload))
             ReplaceNodePayload(node.Id, new ReturnPayload(hasReturnValue));
+    }
+
+    public bool TrySetInvokeMethodSignature(
+        Guid nodeId,
+        string methodName,
+        int argumentCount,
+        out string normalizedName,
+        out string errorMessage)
+    {
+        normalizedName = methodName.Trim();
+        errorMessage = string.Empty;
+
+        if (!SyntaxFacts.IsValidIdentifier(normalizedName))
+        {
+            errorMessage = $"'{methodName}' is not a valid method name.";
+            return false;
+        }
+        if (argumentCount < 0)
+        {
+            errorMessage = "Method argument count cannot be negative.";
+            return false;
+        }
+
+        GraphNode? node = Nodes.FirstOrDefault(candidate => candidate.Id == nodeId);
+        if (node?.Payload is not InvokeMethodPayload invoke)
+        {
+            errorMessage = "The selected node is not an invoke-method node.";
+            return false;
+        }
+
+        return ReplaceNodePayload(
+            nodeId,
+            new InvokeMethodPayload(normalizedName, invoke.StaticTargetType, argumentCount));
     }
 
     public bool TrySetNodeSetting(

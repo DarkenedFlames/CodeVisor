@@ -20,10 +20,17 @@ public partial class MethodCanvasViewModel : ObservableObject
     public object PendingConnection { get; } = new();
     public Point NodeCreationLocation { get; private set; } = new(400, 200);
 
-    [ObservableProperty] private string _generatedCSharpPreview = string.Empty;
-    [ObservableProperty] private string _statusMessage = string.Empty;
-    [ObservableProperty] private string _selectedNodeTypeName = "int";
-    [ObservableProperty] private string _diagnosticSummary = "No diagnostics";
+    [ObservableProperty]
+    public partial string GeneratedCSharpPreview { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string StatusMessage { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string SelectedNodeTypeName { get; set; } = "int";
+
+    [ObservableProperty]
+    public partial string DiagnosticSummary { get; set; } = "No diagnostics";
 
     public MethodCanvasViewModel(
         TypeDefinition ownerType,
@@ -338,24 +345,36 @@ public partial class MethodCanvasViewModel : ObservableObject
 
     public void AddNode(GraphNode newNode)
     {
-        newNode.X = (float)NodeCreationLocation.X;
-        newNode.Y = (float)NodeCreationLocation.Y;
-
-        GraphNode? previousNode = FindLastNodeOnExecutionChain();
-        _graph.AddNode(newNode);
-
-        NodePort? newExecInput = newNode.Ports.FirstOrDefault(port =>
-            port.IsExecution && port.IsInputPort);
-        if ((previousNode?.Payload as IExecutionContinuationPayload)?.ContinuationExecOut is { } outputKey &&
-            newExecInput is not null)
+        try
         {
-            NodePort previousExecOutput = previousNode.GetPort(outputKey);
-            _graph.TryConnect(previousExecOutput.Id, newExecInput.Id, out _);
-        }
+            newNode.X = (float)NodeCreationLocation.X;
+            newNode.Y = (float)NodeCreationLocation.Y;
 
-        RebuildFromModel();
-        RunValidationPipeline();
-        StatusMessage = $"{newNode.Payload.Title} node added.";
+            GraphNode? previousNode = FindLastNodeOnExecutionChain();
+            if (!_graph.AddNode(newNode))
+            {
+                StatusMessage = "The node could not be added.";
+                return;
+            }
+
+            NodePort? newExecInput = newNode.Ports.FirstOrDefault(port =>
+                port.IsExecution && port.IsInputPort);
+            if (previousNode?.Payload is IExecutionContinuationPayload { ContinuationExecOut: { } outputKey } &&
+                newExecInput is not null)
+            {
+                NodePort previousExecOutput = previousNode.GetPort(outputKey);
+                _graph.TryConnect(previousExecOutput.Id, newExecInput.Id, out _);
+            }
+
+            RebuildFromModel();
+            RunValidationPipeline();
+            StatusMessage = $"{newNode.Payload.Title} node added.";
+        }
+        catch (Exception exception)
+        {
+            StatusMessage =
+                $"Node creation failed safely: {exception.GetType().Name}: {exception.Message}";
+        }
     }
 
     private GraphNode? FindLastNodeOnExecutionChain()
@@ -363,7 +382,7 @@ public partial class MethodCanvasViewModel : ObservableObject
         GraphNode current = _graph.Entry;
 
         HashSet<Guid> visited = [current.Id];
-        while ((current.Payload as IExecutionContinuationPayload)?.ContinuationExecOut is { } outputKey &&
+        while (current.Payload is IExecutionContinuationPayload { ContinuationExecOut: { } outputKey } &&
                _graph.FindTargetNode(current, outputKey) is { } next &&
                visited.Add(next.Id))
         {
@@ -414,8 +433,35 @@ public partial class MethodCanvasViewModel : ObservableObject
         StatusMessage = $"Literal set to {rawLiteral}.";
     }
 
-    private void UpdateNodeSetting(NodeViewModel node, string value)
+    private bool UpdateNodeSetting(NodeViewModel node, string value)
     {
+        if (node.Model.Payload is InvokeMethodPayload previousPayload)
+        {
+            string methodName = value.Trim();
+            MethodGraph? signature = _ownerType.Methods.FirstOrDefault(method =>
+                !method.IsConstructor &&
+                string.Equals(method.Name, methodName, StringComparison.Ordinal));
+            int argumentCount = signature?.Parameters.Count ?? 0;
+
+            if (!_graph.TrySetInvokeMethodSignature(
+                    node.Model.Id,
+                    methodName,
+                    argumentCount,
+                    out string normalizedName,
+                    out string invokeError))
+            {
+                StatusMessage = invokeError;
+                return false;
+            }
+
+            node.NotifyPayloadChanged();
+            if (previousPayload.ArgumentCount != argumentCount)
+                RebuildFromModel();
+            RunValidationPipeline();
+            StatusMessage = $"{argumentCount}-argument method '{normalizedName}' selected.";
+            return true;
+        }
+
         if (!_graph.TrySetNodeSetting(
                 node.Model.Id,
                 value,
@@ -423,12 +469,13 @@ public partial class MethodCanvasViewModel : ObservableObject
                 out string errorMessage))
         {
             StatusMessage = errorMessage;
-            return;
+            return false;
         }
 
         node.NotifyPayloadChanged();
         RunValidationPipeline();
         StatusMessage = $"{node.SettingLabel} updated to {normalizedValue}.";
+        return true;
     }
 
     public void RunValidationPipeline()
@@ -530,34 +577,77 @@ public partial class ProjectViewModel : ObservableObject
     public IReadOnlyList<MemberKind> MemberKindNames { get; } =
         [MemberKind.Field, MemberKind.AutoProperty];
 
-    [ObservableProperty] private string _projectName = string.Empty;
-    [ObservableProperty] private TypeDefinition? _selectedType;
-    [ObservableProperty] private MethodCanvasViewModel? _canvas;
-    [ObservableProperty] private MemberDefinition? _selectedMember;
-    [ObservableProperty] private MethodGraph? _selectedMethod;
-    [ObservableProperty] private ParameterDefinition? _selectedParameter;
-    [ObservableProperty] private string _selectedTypeName = string.Empty;
-    [ObservableProperty] private string _selectedTypeNamespace = string.Empty;
-    [ObservableProperty] private string _selectedTypeBaseName = string.Empty;
-    [ObservableProperty] private string _selectedMemberName = string.Empty;
-    [ObservableProperty] private string _selectedMemberTypeName = "int";
-    [ObservableProperty] private MemberKind _selectedMemberKind = MemberKind.Field;
-    [ObservableProperty] private AccessModifier _selectedMemberAccess = AccessModifier.Public;
-    [ObservableProperty] private string _selectedMemberInitializer = string.Empty;
-    [ObservableProperty] private string _selectedMethodName = string.Empty;
-    [ObservableProperty] private string _selectedMethodReturnTypeName = "void";
-    [ObservableProperty] private AccessModifier _selectedMethodAccess = AccessModifier.Public;
-    [ObservableProperty] private bool _selectedMethodIsConstructor;
+    [ObservableProperty]
+    public partial string ProjectName { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial TypeDefinition? SelectedType { get; set; }
+
+    [ObservableProperty]
+    public partial MethodCanvasViewModel? Canvas { get; set; }
+
+    [ObservableProperty]
+    public partial MemberDefinition? SelectedMember { get; set; }
+
+    [ObservableProperty]
+    public partial MethodGraph? SelectedMethod { get; set; }
+
+    [ObservableProperty]
+    public partial ParameterDefinition? SelectedParameter { get; set; }
+
+    [ObservableProperty]
+    public partial string SelectedTypeName { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string SelectedTypeNamespace { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string SelectedTypeBaseName { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string SelectedMemberName { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string SelectedMemberTypeName { get; set; } = "int";
+
+    [ObservableProperty]
+    public partial MemberKind SelectedMemberKind { get; set; } = MemberKind.Field;
+
+    [ObservableProperty]
+    public partial AccessModifier SelectedMemberAccess { get; set; } = AccessModifier.Public;
+
+    [ObservableProperty]
+    public partial string SelectedMemberInitializer { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string SelectedMethodName { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string SelectedMethodReturnTypeName { get; set; } = "void";
+
+    [ObservableProperty]
+    public partial AccessModifier SelectedMethodAccess { get; set; } = AccessModifier.Public;
+
+    [ObservableProperty]
+    public partial bool SelectedMethodIsConstructor { get; set; }
+
     [ObservableProperty] private string _selectedParameterName = string.Empty;
-    [ObservableProperty] private string _selectedParameterTypeName = "int";
-    [ObservableProperty] private string _statusMessage = string.Empty;
-    [ObservableProperty] private string? _projectFilePath;
-    [ObservableProperty] private bool _isDirty;
+    [ObservableProperty]
+    public partial string SelectedParameterTypeName { get; set; } = "int";
+
+    [ObservableProperty]
+    public partial string StatusMessage { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string? ProjectFilePath { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsDirty { get; set; }
 
     public ProjectViewModel(ScriptProject project)
     {
         _project = project;
-        _projectName = project.Name;
+        ProjectName = project.Name;
         Types = new ObservableCollection<TypeDefinition>(project.Types);
         RefreshTypeNames();
 
