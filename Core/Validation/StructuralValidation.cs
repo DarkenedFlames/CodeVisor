@@ -1,3 +1,5 @@
+using CodeVisor.Core.Semantics;
+
 namespace CodeVisor.Core.Validation;
 
 public enum DiagnosticSeverity { Warning, Error }
@@ -20,6 +22,8 @@ public static class StructuralValidator
     public static readonly IReadOnlyList<IStructuralRule> Rules =
     [
         new RequiredInputConnectedRule(),
+        new TypeReferenceInputRule(),
+        new VariableIdentityRule(),
         new AcyclicGraphRule(),
         new UnreachableNodeRule()
     ];
@@ -48,6 +52,243 @@ public class RequiredInputConnectedRule : IStructuralRule
                     "GRAPH001",
                     $"Required input '{port.Name}' is not connected.");
             }
+    }
+}
+
+public sealed class TypeReferenceInputRule : IStructuralRule
+{
+    public IEnumerable<GraphDiagnostic> Validate(MethodGraph graph)
+    {
+        foreach (GraphNode node in graph.Nodes)
+        {
+            PortKey? typeInput = node.Payload switch
+            {
+                IsPayload => IsPayload.Type,
+                AsPayload => AsPayload.Type,
+                _ => null
+            };
+            if (typeInput is not { } key ||
+                graph.FindSourceNode(node, key) is not { } source ||
+                source.Payload is TypeReferencePayload)
+                continue;
+
+            yield return new GraphDiagnostic(
+                node.Id,
+                node.GetPort(key).Id,
+                DiagnosticSeverity.Error,
+                "GRAPH004",
+                "The type input must be connected to a Type Reference node.");
+        }
+    }
+}
+
+public sealed class VariableIdentityRule : IStructuralRule
+{
+    public IEnumerable<GraphDiagnostic> Validate(MethodGraph graph)
+    {
+        Dictionary<Guid, int> identityCounts = [];
+        void AddIdentity(Guid id)
+            => identityCounts[id] = identityCounts.GetValueOrDefault(id) + 1;
+
+        foreach (ParameterDefinition parameter in graph.Parameters)
+            if (parameter.Id != Guid.Empty)
+                AddIdentity(parameter.Id);
+        foreach (IDeclaredVariablePayload declaration in graph.Nodes
+                     .Select(node => node.Payload)
+                     .OfType<IDeclaredVariablePayload>())
+            if (declaration.VariableId is { } id && id != Guid.Empty)
+                AddIdentity(id);
+
+        foreach (GraphNode node in graph.Nodes)
+        {
+            if (node.Payload is not IDeclaredVariablePayload declaration)
+                continue;
+            if (declaration.VariableId is { } id &&
+                id != Guid.Empty &&
+                identityCounts.GetValueOrDefault(id) == 1)
+                continue;
+
+            yield return new GraphDiagnostic(
+                node.Id,
+                null,
+                DiagnosticSeverity.Error,
+                "GRAPH006",
+                $"Variable declaration '{declaration.DeclaredVariableName}' has an invalid identity.");
+        }
+
+        foreach (GraphNode node in graph.Nodes)
+        {
+            if (node.Payload is not IReferencedVariablePayload reference)
+                continue;
+            if (reference.VariableId is { } variableId &&
+                variableId != Guid.Empty &&
+                identityCounts.GetValueOrDefault(variableId) == 1)
+                continue;
+
+            yield return new GraphDiagnostic(
+                node.Id,
+                null,
+                DiagnosticSeverity.Error,
+                "GRAPH005",
+                $"Variable reference '{reference.VariableName}' has no valid declaration identity.");
+        }
+    }
+}
+
+public sealed class ProjectTypeIdentityRule(
+    ProjectTypeResolver resolver,
+    string preferredNamespace) : IStructuralRule
+{
+    public IEnumerable<GraphDiagnostic> Validate(MethodGraph graph)
+    {
+        foreach (GraphNode node in graph.Nodes)
+        {
+            if (node.Payload is not IReferencedTypePayload referenced)
+                continue;
+
+            foreach (TypeRef reference in referenced.ReferencedTypes)
+            {
+                ProjectTypeResolution resolution = resolver.Resolve(reference, preferredNamespace);
+                bool invalid = reference.ProjectTypeId is not null
+                    ? resolution.Status != ProjectTypeResolutionStatus.Resolved
+                    : resolution.Status == ProjectTypeResolutionStatus.Ambiguous;
+                if (!invalid)
+                    continue;
+
+                yield return new GraphDiagnostic(
+                    node.Id,
+                    null,
+                    DiagnosticSeverity.Error,
+                    "GRAPH007",
+                    reference.ProjectTypeId is null
+                        ? $"Project type reference '{reference.Name}' is ambiguous."
+                        : $"Project type reference '{reference.Name}' has no matching declaration identity.");
+            }
+        }
+    }
+}
+
+public sealed class ClrTypeIdentityRule : IStructuralRule
+{
+    public IEnumerable<GraphDiagnostic> Validate(MethodGraph graph)
+    {
+        foreach (GraphNode node in graph.Nodes)
+        {
+            if (node.Payload is not IReferencedTypePayload referenced)
+                continue;
+
+            foreach (TypeRef reference in referenced.ReferencedTypes)
+            {
+                ClrTypeResolution resolution = ClrTypeResolver.Resolve(reference);
+                bool invalid = reference.ClrTypeIdentity is not null
+                    ? resolution.Status != ClrTypeResolutionStatus.Resolved
+                    : resolution.Status == ClrTypeResolutionStatus.Ambiguous;
+                if (!invalid)
+                    continue;
+
+                yield return new GraphDiagnostic(
+                    node.Id,
+                    null,
+                    DiagnosticSeverity.Error,
+                    "GRAPH009",
+                    reference.ClrTypeIdentity is null
+                        ? $"CLR type reference '{reference.Name}' is ambiguous."
+                        : $"CLR type reference '{reference.Name}' has no matching metadata identity.");
+            }
+        }
+    }
+}
+
+public sealed class TypeDeclarationIdentityRule(
+    IEnumerable<TypeDefinition> projectTypes,
+    ProjectTypeResolver resolver) : IStructuralRule
+{
+    public IEnumerable<GraphDiagnostic> Validate(MethodGraph graph)
+    {
+        foreach (TypeDefinition type in projectTypes)
+        {
+            IEnumerable<TypeRef> references = new[] { type.BaseType }
+                .OfType<TypeRef>()
+                .Concat(type.Members.Select(member => member.Type))
+                .Concat(type.Methods.SelectMany(method =>
+                    new[] { method.ReturnType }.Concat(method.Parameters.Select(parameter => parameter.Type))));
+
+            foreach (TypeRef reference in references)
+            {
+                if (reference.ClrTypeIdentity is not null)
+                {
+                    if (ClrTypeResolver.Resolve(reference).Status != ClrTypeResolutionStatus.Resolved)
+                    {
+                        yield return new GraphDiagnostic(
+                            null,
+                            null,
+                            DiagnosticSeverity.Error,
+                            "GRAPH009",
+                            $"CLR type reference '{reference.Name}' has no matching metadata identity.");
+                    }
+                    continue;
+                }
+
+                ProjectTypeResolution resolution = resolver.Resolve(reference, type.Namespace);
+                bool invalid = reference.ProjectTypeId is not null
+                    ? resolution.Status != ProjectTypeResolutionStatus.Resolved
+                    : resolution.Status == ProjectTypeResolutionStatus.Ambiguous;
+                if (invalid)
+                {
+                    yield return new GraphDiagnostic(
+                        null,
+                        null,
+                        DiagnosticSeverity.Error,
+                        "GRAPH007",
+                        reference.ProjectTypeId is null
+                            ? $"Project type reference '{reference.Name}' is ambiguous."
+                            : $"Project type reference '{reference.Name}' has no matching declaration identity.");
+                }
+            }
+        }
+    }
+}
+
+public sealed class ProjectSymbolIdentityRule(
+    IEnumerable<TypeDefinition> projectTypes) : IStructuralRule
+{
+    private readonly HashSet<Guid> _memberIds = projectTypes
+        .SelectMany(type => type.Members)
+        .Select(member => member.Id)
+        .ToHashSet();
+    private readonly HashSet<Guid> _methodIds = projectTypes
+        .SelectMany(type => type.Methods)
+        .Select(method => method.Id)
+        .ToHashSet();
+
+    public IEnumerable<GraphDiagnostic> Validate(MethodGraph graph)
+    {
+        foreach (GraphNode node in graph.Nodes)
+        {
+            Guid? symbolId = node.Payload switch
+            {
+                InvokeMethodPayload invoke => invoke.MethodId,
+                MemberAccessPayload member => member.MemberId,
+                SetMemberPayload member => member.MemberId,
+                _ => null
+            };
+            if (symbolId is not { } id)
+                continue;
+
+            bool exists = node.Payload is InvokeMethodPayload
+                ? _methodIds.Contains(id)
+                : _memberIds.Contains(id);
+            if (exists)
+                continue;
+
+            string kind = node.Payload is InvokeMethodPayload ? "method" : "member";
+            yield return new GraphDiagnostic(
+                node.Id,
+                null,
+                DiagnosticSeverity.Error,
+                "GRAPH008",
+                $"The referenced project {kind} is unavailable.");
+        }
     }
 }
 

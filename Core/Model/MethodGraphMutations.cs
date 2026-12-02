@@ -147,7 +147,7 @@ public partial class MethodGraph
 
     public bool DisconnectPort(Guid portId) => RemoveEdges(edge => edge.IsConnectedToPort(portId));
 
-    public void ApplySpineLayout(
+    public IReadOnlyDictionary<Guid, (float X, float Y)> CalculateSpineLayout(
         float execStepX = 340f,
         float branchStepY = 200f,
         float dataOffsetX = -260f,
@@ -232,9 +232,9 @@ public partial class MethodGraph
             for (int i = 0; i < nodes.Length; i++)
             {
                 GraphNode node = nodes[i];
-                node.X = 80f + group.Key * execStepX;
-                node.Y = startY + i * branchStepY;
-                occupied[node.Id] = (node.X, node.Y);
+                occupied[node.Id] = (
+                    80f + group.Key * execStepX,
+                    startY + i * branchStepY);
             }
         }
 
@@ -253,15 +253,14 @@ public partial class MethodGraph
                 if (FindSourceNode(consumer, key) is not { } source)
                     continue;
 
-                float targetX = consumer.X + dataOffsetX;
-                float targetY = consumer.Y + (i - (dataInputs.Length - 1) * 0.5f) * dataStepY;
+                (float consumerX, float consumerY) = occupied[consumer.Id];
+                float targetX = consumerX + dataOffsetX;
+                float targetY = consumerY + (i - (dataInputs.Length - 1) * 0.5f) * dataStepY;
                 if (positionedData.Contains(source.Id))
                     continue;
 
                 targetY = FindOpenPosition(targetX, targetY, occupied);
-                source.X = targetX;
-                source.Y = targetY;
-                occupied[source.Id] = (source.X, source.Y);
+                occupied[source.Id] = (targetX, targetY);
                 positionedData.Add(source.Id);
 
                 LayoutDataDependencies(source, occupied, positionedData, dataOffsetX, dataStepY);
@@ -274,9 +273,7 @@ public partial class MethodGraph
                      .Where(node => !occupied.ContainsKey(node.Id))
                      .OrderBy(node => node.Id))
         {
-            orphan.X = orphanX;
-            orphan.Y = orphanY;
-            occupied[orphan.Id] = (orphan.X, orphan.Y);
+            occupied[orphan.Id] = (orphanX, orphanY);
             orphanX += execStepX;
         }
 
@@ -297,12 +294,11 @@ public partial class MethodGraph
                     !placed.Add(source.Id))
                     continue;
 
-                float x = producer.X + horizontalOffset;
-                float y = producer.Y + (i - (inputs.Length - 1) * 0.5f) * verticalStep;
+                (float producerX, float producerY) = positions[producer.Id];
+                float x = producerX + horizontalOffset;
+                float y = producerY + (i - (inputs.Length - 1) * 0.5f) * verticalStep;
                 y = FindOpenPosition(x, y, positions);
-                source.X = x;
-                source.Y = y;
-                positions[source.Id] = (source.X, source.Y);
+                positions[source.Id] = (x, y);
                 LayoutDataDependencies(source, positions, placed, horizontalOffset, verticalStep);
             }
         }
@@ -322,6 +318,8 @@ public partial class MethodGraph
             }
             return y;
         }
+
+        return occupied;
     }
 
     public bool ReplaceNodePayload(Guid nodeId, INodePayload payload)
@@ -385,7 +383,13 @@ public partial class MethodGraph
 
         return ReplaceNodePayload(
             nodeId,
-            new InvokeMethodPayload(normalizedName, invoke.StaticTargetType, argumentCount));
+            new InvokeMethodPayload(
+                normalizedName,
+                invoke.StaticTargetType,
+                argumentCount,
+                invoke.MethodId,
+                invoke.MethodSymbolKey,
+                invoke.ReturnType));
     }
 
     public bool TrySetNodeSetting(

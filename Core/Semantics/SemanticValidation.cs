@@ -7,69 +7,14 @@ namespace CodeVisor.Core.Semantics;
 
 public static class RoslynSemanticValidator
 {
-    private static readonly Lazy<ImmutableArray<MetadataReference>> DefaultReferences =
-        new(LoadTrustedPlatformAssemblies);
-    private static readonly Lazy<CSharpCompilation> TypeCatalogCompilation =
-        new(() => CSharpCompilation.Create(
-            assemblyName: "CodeVisorTypeCatalog",
-            references: DefaultReferences.Value));
+    private static ImmutableArray<MetadataReference> DefaultReferences =>
+        ClrTypeResolver.MetadataReferences;
 
-    public static IEnumerable<string> GetImportedTypeNames()
-    {
-        HashSet<string> accessibleNames = new[] { "System", "System.Collections.Generic", "System.Linq" }
-            .SelectMany(GetNamespaceTypes)
-            .ToHashSet(StringComparer.Ordinal);
-        string[] commonTypes =
-        [
-            "DateOnly", "DateTime", "DateTimeOffset", "Exception", "Guid",
-            "Random", "TimeSpan", "Uri"
-        ];
-
-        return commonTypes
-            .Where(accessibleNames.Contains)
-            .OrderBy(name => name, StringComparer.Ordinal);
-    }
+    public static IEnumerable<string> GetImportedTypeNames(bool includeStaticTypes = false)
+        => ClrTypeResolver.GetImportedTypeNames(includeStaticTypes);
 
     public static IEnumerable<string> GetGenericTypeNames(IEnumerable<string> elementTypeNames)
-    {
-        INamespaceSymbol? genericNamespace = FindNamespace("System.Collections.Generic");
-        if (genericNamespace is null)
-            return [];
-
-        string[] genericNames = ["List"];
-        string[] availableGenericNames = [.. genericNamespace.GetTypeMembers()
-            .Where(type => type.DeclaredAccessibility == Microsoft.CodeAnalysis.Accessibility.Public &&
-                           type.Arity == 1 &&
-                           genericNames.Contains(type.Name, StringComparer.Ordinal))
-            .Select(type => type.Name)
-            .Distinct(StringComparer.Ordinal)];
-
-        return elementTypeNames
-            .Where(name => !string.IsNullOrWhiteSpace(name) && !name.Contains('<'))
-            .SelectMany(elementType => availableGenericNames.Select(name => $"{name}<{elementType}>"));
-    }
-
-    private static IEnumerable<string> GetNamespaceTypes(string namespaceName)
-    {
-        INamespaceSymbol? targetNamespace = FindNamespace(namespaceName);
-        if (targetNamespace is null)
-            return [];
-
-        return targetNamespace.GetTypeMembers()
-            .Where(type => type.DeclaredAccessibility == Microsoft.CodeAnalysis.Accessibility.Public &&
-                           type.Arity == 0 &&
-                           !type.IsStatic &&
-                           type.TypeKind is TypeKind.Class or TypeKind.Struct or TypeKind.Interface or TypeKind.Enum)
-            .Select(type => type.Name);
-    }
-
-    private static INamespaceSymbol? FindNamespace(string namespaceName)
-    {
-        INamespaceSymbol? current = TypeCatalogCompilation.Value.GlobalNamespace;
-        foreach (string segment in namespaceName.Split('.'))
-            current = current?.GetNamespaceMembers().FirstOrDefault(candidate => candidate.Name == segment);
-        return current;
-    }
+        => ClrTypeResolver.GetGenericTypeNames(elementTypeNames);
 
     public static List<GraphDiagnostic> Validate(
         IEnumerable<(string SourceCode, List<(TextSpan Span, Guid NodeId)> Spans)> files,
@@ -86,8 +31,8 @@ public static class RoslynSemanticValidator
         }
 
         var references = additionalReferences is null
-            ? DefaultReferences.Value
-            : DefaultReferences.Value.Concat(additionalReferences);
+            ? DefaultReferences
+            : DefaultReferences.Concat(additionalReferences);
 
         var compilation = CSharpCompilation.Create(
             assemblyName: "CodeVisorValidation",
@@ -122,13 +67,5 @@ public static class RoslynSemanticValidator
         }
 
         return results;
-    }
-
-    private static ImmutableArray<MetadataReference> LoadTrustedPlatformAssemblies()
-    {
-        var trustedAssemblies = ((string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES"))?
-            .Split(Path.PathSeparator) ?? Array.Empty<string>();
-
-        return [.. trustedAssemblies.Select(path => (MetadataReference)MetadataReference.CreateFromFile(path))];
     }
 }

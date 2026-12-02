@@ -1,7 +1,7 @@
-using System.Collections.Immutable;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Emit;
+using CodeVisor.Core.Semantics;
 
 namespace CodeVisor.Core.Build;
 
@@ -33,7 +33,7 @@ public static class BuildExportService
         CSharpCompilation compilation = CSharpCompilation.Create(
             assemblyName,
             [tree],
-            LoadReferences(),
+            ClrTypeResolver.MetadataReferences,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
         EmitResult emit = compilation.Emit(outputPath);
@@ -44,10 +44,4 @@ public static class BuildExportService
             diagnostic.Severity is Microsoft.CodeAnalysis.DiagnosticSeverity.Error or Microsoft.CodeAnalysis.DiagnosticSeverity.Warning)]);
     }
 
-    private static ImmutableArray<MetadataReference> LoadReferences()
-    {
-        string[] trusted = ((string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES"))?
-            .Split(Path.PathSeparator) ?? [];
-        return [.. trusted.Select(path => (MetadataReference)MetadataReference.CreateFromFile(path))];
-    }
 }

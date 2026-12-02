@@ -68,7 +68,7 @@ public static class CodeEmitterRegistry
         {
             string target = payload.StaticTargetType is { } staticType
                 ? staticType.ToString()
-                : context.ResolveInputExpression(node, SetMemberPayload.Target, "this");
+                : context.ResolveTargetExpression(node, SetMemberPayload.Target, "this");
             context.AppendLine($"{target}.{payload.MemberName} = {context.ResolveInputExpression(node, SetMemberPayload.Value)};");
         });
         RegisterStatement<InvokeMethodPayload>((context, node, payload) =>
@@ -109,6 +109,7 @@ public static class CodeEmitterRegistry
         });
 
         RegisterExpression<GetVariablePayload>((context, node, payload) => payload.VariableName);
+        RegisterExpression<NullLiteralPayload>((context, node, payload) => "null");
         RegisterExpression<LiteralPayload>((context, node, payload) => payload.RawLiteral);
         RegisterExpression<ListLiteralPayload>((context, node, payload) => context.EmitListLiteral(node, payload));
         RegisterExpression<BinaryOperatorPayload>((context, node, payload) => context.EmitBinaryOperator(node, payload));
@@ -143,6 +144,11 @@ public static class CodeEmitterRegistry
             $"({context.ResolveInputExpression(node, NullCoalescingPayload.Value)} ?? {context.ResolveInputExpression(node, NullCoalescingPayload.Fallback)})");
         RegisterExpression<CastPayload>((context, node, payload) =>
             $"({payload.TargetType}){context.ResolveInputExpression(node, CastPayload.Value)}");
+        RegisterExpression<TypeReferencePayload>((context, node, payload) => $"typeof({payload.Type})");
+        RegisterExpression<IsPayload>((context, node, payload) =>
+            $"({context.ResolveInputExpression(node, IsPayload.Value)} is {context.ResolveTypeInput(node, IsPayload.Type)})");
+        RegisterExpression<AsPayload>((context, node, payload) =>
+            $"({context.ResolveInputExpression(node, AsPayload.Value)} as {context.ResolveTypeInput(node, AsPayload.Type)})");
         RegisterExpression<ArrayLiteralPayload>((context, node, payload) =>
         {
             IEnumerable<string> items = Enumerable.Range(0, payload.ItemCount)
@@ -297,6 +303,19 @@ public sealed class EmitContext
         return expression;
     }
 
+    public string ResolveTargetExpression(GraphNode node, PortKey key, string fallback)
+    {
+        GraphNode? sourceNode = Graph.FindSourceNode(node, key);
+        return sourceNode?.Payload is TypeReferencePayload typeReference
+            ? typeReference.Type.ToString()
+            : ResolveInputExpression(node, key, fallback);
+    }
+
+    public string ResolveTypeInput(GraphNode node, PortKey key)
+        => Graph.FindSourceNode(node, key)?.Payload is TypeReferencePayload typeReference
+            ? typeReference.Type.ToString()
+            : "object";
+
     // ==========================================
     // Compound Statements
     // ==========================================
@@ -367,6 +386,12 @@ public sealed class EmitContext
             BinaryOperatorKind.GreaterOrEqual => ">=",
             BinaryOperatorKind.And => "&&",
             BinaryOperatorKind.Or => "||",
+            BinaryOperatorKind.BitwiseAnd => "&",
+            BinaryOperatorKind.BitwiseOr => "|",
+            BinaryOperatorKind.ExclusiveOr => "^",
+            BinaryOperatorKind.LeftShift => "<<",
+            BinaryOperatorKind.RightShift => ">>",
+            BinaryOperatorKind.UnsignedRightShift => ">>>",
             _ => throw new ArgumentOutOfRangeException(nameof(payload.Operator), payload.Operator, null)
         };
 
@@ -392,7 +417,7 @@ public sealed class EmitContext
     {
         string target = payload.StaticTargetType is { } staticType
             ? staticType.ToString()
-            : ResolveInputExpression(node, InvokeMethodPayload.Target, "this");
+            : ResolveTargetExpression(node, InvokeMethodPayload.Target, "this");
 
         IEnumerable<string> args = Enumerable.Range(0, payload.ArgumentCount)
             .Select(i => ResolveInputExpression(node, InvokeMethodPayload.Arg(i)));
@@ -404,7 +429,7 @@ public sealed class EmitContext
     {
         string target = payload.StaticTargetType is { } staticType
             ? staticType.ToString()
-            : ResolveInputExpression(node, MemberAccessPayload.Target, "this");
+            : ResolveTargetExpression(node, MemberAccessPayload.Target, "this");
 
         return $"{target}.{payload.MemberName}";
     }
@@ -440,11 +465,12 @@ public static class GenerationExtensions
             string init = string.IsNullOrWhiteSpace(member.InitializerExpression)
                 ? ""
                 : $" = {member.InitializerExpression};";
+            string staticModifier = member.IsStatic ? "static " : "";
 
             if (member.Kind == MemberKind.Field)
-                sb.AppendLine($"    {access} {member.Type} {member.Name}{(string.IsNullOrEmpty(init) ? ";" : init)}");
+                sb.AppendLine($"    {access} {staticModifier}{member.Type} {member.Name}{(string.IsNullOrEmpty(init) ? ";" : init)}");
             else
-                sb.AppendLine($"    {access} {member.Type} {member.Name} {{ get; set; }}{init}");
+                sb.AppendLine($"    {access} {staticModifier}{member.Type} {member.Name} {{ get; set; }}{init}");
         }
 
         if (typeDef.Members.Count > 0 && typeDef.Methods.Count > 0)
@@ -470,11 +496,12 @@ public static class GenerationExtensions
         List<(TextSpan Span, Guid NodeId)> spans)
     {
         string access = method.Access.ToString().ToLowerInvariant();
+        string staticModifier = method.IsStatic && !method.IsConstructor ? "static " : "";
         string paramsList = string.Join(", ", method.Parameters.Select(p => $"{p.Type} {p.Name}"));
 
         string signature = method.IsConstructor
             ? $"    {access} {owner.Name}({paramsList})"
-            : $"    {access} {method.ReturnType} {method.Name}({paramsList})";
+            : $"    {access} {staticModifier}{method.ReturnType} {method.Name}({paramsList})";
 
         sb.AppendLine(signature);
         sb.AppendLine("    {");

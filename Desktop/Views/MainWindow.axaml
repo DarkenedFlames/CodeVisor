@@ -4,12 +4,24 @@
         xmlns:nodes="clr-namespace:Nodify.Avalonia.Nodes;assembly=Nodify.Avalonia"
         xmlns:connections="clr-namespace:Nodify.Avalonia.Connections;assembly=Nodify.Avalonia"
         xmlns:model="clr-namespace:CodeVisor.Core.Model;assembly=CodeVisor"
+        xmlns:vm="clr-namespace:CodeVisor.Desktop.ViewModels"
         x:Class="CodeVisor.Desktop.Views.MainWindow"
         Icon="/Assets/CodeVisor.ico"
         x:CompileBindings="False"
         Title="CodeVisor"
         Width="1400"
         Height="850">
+
+    <Window.Resources>
+        <ControlTemplate x:Key="TypedPortConnectorTemplate" TargetType="TemplatedControl">
+            <Grid Width="12" Height="12" Background="Transparent">
+                <Path Data="{Binding ConnectorGeometry}"
+                      Fill="{Binding PortBrush}"
+                      Stretch="Fill"
+                      IsHitTestVisible="False" />
+            </Grid>
+        </ControlTemplate>
+    </Window.Resources>
 
     <Grid ColumnDefinitions="340,*,420">
         <Border Grid.Column="0" Background="#171717" Padding="12">
@@ -22,6 +34,7 @@
                         <MenuItem Header="Save _As..." Click="SaveProjectAs_Click" />
                         <MenuItem Header="_Import C#..." Click="ImportSource_Click" />
                         <MenuItem x:Name="RecentProjectsMenu" Header="Recent Projects" />
+                        <MenuItem x:Name="RecoverProjectsMenu" Header="Recover Autosaved Projects" />
                         <MenuItem x:Name="OpenProjectsMenu" Header="Open Projects" />
                         <MenuItem Header="_Close Project" Click="CloseProject_Click" />
                         <Separator />
@@ -44,7 +57,14 @@
                              SelectedItem="{Binding SelectedType, Mode=TwoWay}">
                         <ListBox.ItemTemplate>
                             <DataTemplate>
-                                <TextBlock Text="{Binding Name}" />
+                                <Grid>
+                                    <TextBlock Text="{Binding Name}"
+                                               PointerPressed="InlineRenameTextBlock_PointerPressed" />
+                                    <TextBox MinWidth="110"
+                                             IsVisible="False"
+                                             KeyDown="InlineRenameTextBox_KeyDown"
+                                             LostFocus="InlineRenameTextBox_LostFocus" />
+                                </Grid>
                             </DataTemplate>
                         </ListBox.ItemTemplate>
                     </ListBox>
@@ -83,6 +103,8 @@
                                         <Button Content="+ Field" Command="{Binding AddFieldCommand}" />
                                         <Button Content="+ Property" Command="{Binding AddPropertyCommand}" />
                                         <Button Content="Remove" Command="{Binding DeleteMemberCommand}" />
+                                        <Button Content="Up" Command="{Binding MoveMemberUpCommand}" />
+                                        <Button Content="Down" Command="{Binding MoveMemberDownCommand}" />
                                     </StackPanel>
 
                                     <ListBox Height="120"
@@ -90,7 +112,14 @@
                                              SelectedItem="{Binding SelectedMember, Mode=TwoWay}">
                                         <ListBox.ItemTemplate>
                                             <DataTemplate>
-                                                <TextBlock Text="{Binding Name}" />
+                                                <Grid>
+                                                    <TextBlock Text="{Binding Name}"
+                                                               PointerPressed="InlineRenameTextBlock_PointerPressed" />
+                                                    <TextBox MinWidth="110"
+                                                             IsVisible="False"
+                                                             KeyDown="InlineRenameTextBox_KeyDown"
+                                                             LostFocus="InlineRenameTextBox_LostFocus" />
+                                                </Grid>
                                             </DataTemplate>
                                         </ListBox.ItemTemplate>
                                     </ListBox>
@@ -111,6 +140,9 @@
                                     <ComboBox ItemsSource="{Binding AccessModifierNames}"
                                               SelectedItem="{Binding SelectedMemberAccess, Mode=TwoWay}" />
 
+                                    <CheckBox Content="Static"
+                                              IsChecked="{Binding SelectedMemberIsStatic, Mode=TwoWay}" />
+
                                     <TextBlock Text="Initializer (optional C# expression)" TextWrapping="Wrap" />
                                     <TextBox Text="{Binding SelectedMemberInitializer, Mode=TwoWay}"
                                              PlaceholderText="e.g. 10 or new MyClass()" />
@@ -128,6 +160,8 @@
                                         <Button Content="+ Method" Command="{Binding AddMethodCommand}" />
                                         <Button Content="+ Constructor" Command="{Binding AddConstructorCommand}" />
                                         <Button Content="Remove" Command="{Binding DeleteMethodCommand}" />
+                                        <Button Content="Up" Command="{Binding MoveMethodUpCommand}" />
+                                        <Button Content="Down" Command="{Binding MoveMethodDownCommand}" />
                                     </StackPanel>
 
                                     <ListBox Height="110"
@@ -135,7 +169,14 @@
                                              SelectedItem="{Binding SelectedMethod, Mode=TwoWay}">
                                         <ListBox.ItemTemplate>
                                             <DataTemplate>
-                                                <TextBlock Text="{Binding Name}" />
+                                                <Grid>
+                                                    <TextBlock Text="{Binding Name}"
+                                                               PointerPressed="InlineRenameTextBlock_PointerPressed" />
+                                                    <TextBox MinWidth="110"
+                                                             IsVisible="False"
+                                                             KeyDown="InlineRenameTextBox_KeyDown"
+                                                             LostFocus="InlineRenameTextBox_LostFocus" />
+                                                </Grid>
                                             </DataTemplate>
                                         </ListBox.ItemTemplate>
                                     </ListBox>
@@ -152,6 +193,9 @@
                                     <ComboBox ItemsSource="{Binding AccessModifierNames}"
                                               SelectedItem="{Binding SelectedMethodAccess, Mode=TwoWay}" />
 
+                                    <CheckBox Content="Static"
+                                              IsChecked="{Binding SelectedMethodIsStatic, Mode=TwoWay}" />
+
                                     <CheckBox Content="Constructor"
                                               IsChecked="{Binding SelectedMethodIsConstructor, Mode=TwoWay}" />
 
@@ -163,6 +207,8 @@
                                     <StackPanel Orientation="Horizontal" Spacing="4">
                                         <Button Content="+ Parameter" Command="{Binding AddParameterCommand}" />
                                         <Button Content="Remove" Command="{Binding DeleteParameterCommand}" />
+                                        <Button Content="Up" Command="{Binding MoveParameterUpCommand}" />
+                                        <Button Content="Down" Command="{Binding MoveParameterDownCommand}" />
                                     </StackPanel>
 
                                     <ListBox Height="80"
@@ -170,7 +216,14 @@
                                              SelectedItem="{Binding SelectedParameter, Mode=TwoWay}">
                                         <ListBox.ItemTemplate>
                                             <DataTemplate>
-                                                <TextBlock Text="{Binding Name}" />
+                                                <Grid>
+                                                    <TextBlock Text="{Binding Name}"
+                                                               PointerPressed="InlineRenameTextBlock_PointerPressed" />
+                                                    <TextBox MinWidth="110"
+                                                             IsVisible="False"
+                                                             KeyDown="InlineRenameTextBox_KeyDown"
+                                                             LostFocus="InlineRenameTextBox_LostFocus" />
+                                                </Grid>
                                             </DataTemplate>
                                         </ListBox.ItemTemplate>
                                     </ListBox>
@@ -187,6 +240,24 @@
                                             Command="{Binding SaveParameterCommand}" />
                                 </StackPanel>
                             </ScrollViewer>
+                        </TabItem>
+
+                        <TabItem Header="Assemblies">
+                            <StackPanel Spacing="8" Margin="8">
+                                <TextBlock Text="Referenced assemblies are stored relative to the project file."
+                                           TextWrapping="Wrap" />
+                                <ListBox Height="220"
+                                         ItemsSource="{Binding AssemblyReferences}"
+                                         SelectedItem="{Binding SelectedAssemblyReferencePath, Mode=TwoWay}" />
+                                <StackPanel Orientation="Horizontal" Spacing="4">
+                                    <Button Content="Add DLL..."
+                                            Click="AddAssemblyReference_Click" />
+                                    <Button Content="Remove"
+                                            Click="RemoveAssemblyReference_Click" />
+                                </StackPanel>
+                                <TextBlock Text="Removed assemblies stay loaded until CodeVisor restarts."
+                                           TextWrapping="Wrap" />
+                            </StackPanel>
                         </TabItem>
                     </TabControl>
 
@@ -214,6 +285,8 @@
                                  Grid.Row="1"
                                  ItemsSource="{Binding Canvas.Nodes}"
                                  Connections="{Binding Canvas.Edges}"
+                                 ViewportLocation="{Binding Canvas.ViewportLocation, Mode=TwoWay}"
+                                 ViewportZoom="{Binding Canvas.ViewportZoom, Mode=TwoWay}"
                                  PendingConnection="{Binding Canvas.PendingConnection}"
                                  ConnectionCompletedCommand="{Binding Canvas.ConnectPortsCommand}"
                                  RemoveConnectionCommand="{Binding Canvas.DeleteConnectionCommand}"
@@ -223,7 +296,8 @@
                 <nodify:NodifyEditor.ContextMenu>
                     <ContextMenu DataContext="{Binding}">
                         <MenuItem x:Name="AddNodeMenuItem" Header="Add Node">
-                            <MenuItem Header="Control Flow">
+                            <MenuItem Header="Control Flow"
+                                      Foreground="{x:Static vm:NodeVisualPalette.ControlFlowHeader}">
                                 <MenuItem Header="Return" Command="{Binding Canvas.AddReturnNodeCommand}" />
                                 <MenuItem Header="If Branch" Command="{Binding Canvas.AddIfNodeCommand}" />
                                 <MenuItem Header="While Loop" Command="{Binding Canvas.AddWhileNodeCommand}" />
@@ -235,22 +309,37 @@
                                 <MenuItem Header="Throw" Command="{Binding Canvas.AddThrowNodeCommand}" />
                             </MenuItem>
 
-                            <MenuItem Header="Variables">
+                            <MenuItem Header="Variables and Collections"
+                                      Foreground="{x:Static vm:NodeVisualPalette.DataHeader}">
                                 <MenuItem x:Name="DeclareVariableMenuItem" Header="Declare Variable" />
                                 <MenuItem x:Name="CreateListMenuItem" Header="Create List" />
                                 <MenuItem x:Name="CreateArrayMenuItem" Header="Create Array" />
                                 <MenuItem Header="Get Variable" Command="{Binding Canvas.AddGetVariableNodeCommand}" />
                                 <MenuItem Header="Set Variable" Command="{Binding Canvas.AddSetVariableNodeCommand}" />
+                                <MenuItem Header="Array Access" Command="{Binding Canvas.AddArrayAccessNodeCommand}" />
+                                <MenuItem Header="Collection Add" Command="{Binding Canvas.AddCollectionAddNodeCommand}" />
+                                <MenuItem Header="Collection Remove" Command="{Binding Canvas.AddCollectionRemoveNodeCommand}" />
                             </MenuItem>
 
-                            <MenuItem Header="Literals">
-                                <MenuItem Header="Integer" Command="{Binding Canvas.AddIntLiteralNodeCommand}" />
-                                <MenuItem Header="Float" Command="{Binding Canvas.AddFloatLiteralNodeCommand}" />
-                                <MenuItem Header="Boolean" Command="{Binding Canvas.AddBoolLiteralNodeCommand}" />
-                                <MenuItem Header="String" Command="{Binding Canvas.AddStringLiteralNodeCommand}" />
+                            <MenuItem Header="Literals"
+                                      Foreground="{x:Static vm:NodeVisualPalette.DataHeader}">
+                                <MenuItem Header="Null" Command="{Binding Canvas.AddNullLiteralNodeCommand}" />
+                                <MenuItem Header="Integer"
+                                          Command="{Binding Canvas.AddLiteralNodeCommand}"
+                                          CommandParameter="int" />
+                                <MenuItem Header="Float"
+                                          Command="{Binding Canvas.AddLiteralNodeCommand}"
+                                          CommandParameter="float" />
+                                <MenuItem Header="Boolean"
+                                          Command="{Binding Canvas.AddLiteralNodeCommand}"
+                                          CommandParameter="bool" />
+                                <MenuItem Header="String"
+                                          Command="{Binding Canvas.AddLiteralNodeCommand}"
+                                          CommandParameter="string" />
                             </MenuItem>
 
-                            <MenuItem Header="Operators">
+                            <MenuItem Header="Operators"
+                                      Foreground="{x:Static vm:NodeVisualPalette.OperatorHeader}">
                                 <MenuItem Header="Arithmetic">
                                     <MenuItem Header="Add"
                                               Command="{Binding Canvas.AddBinaryOperatorCommand}"
@@ -305,6 +394,32 @@
                                               CommandParameter="{x:Static model:BinaryOperatorKind.Or}" />
                                 </MenuItem>
 
+                                <MenuItem Header="Bitwise">
+                                    <MenuItem Header="AND (&amp;)"
+                                              Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                                              CommandParameter="{x:Static model:BinaryOperatorKind.BitwiseAnd}" />
+
+                                    <MenuItem Header="OR (|)"
+                                              Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                                              CommandParameter="{x:Static model:BinaryOperatorKind.BitwiseOr}" />
+
+                                    <MenuItem Header="XOR (^)"
+                                              Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                                              CommandParameter="{x:Static model:BinaryOperatorKind.ExclusiveOr}" />
+
+                                    <MenuItem Header="Left Shift (&lt;&lt;)"
+                                              Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                                              CommandParameter="{x:Static model:BinaryOperatorKind.LeftShift}" />
+
+                                    <MenuItem Header="Right Shift (&gt;&gt;)"
+                                              Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                                              CommandParameter="{x:Static model:BinaryOperatorKind.RightShift}" />
+
+                                    <MenuItem Header="Unsigned Right Shift (&gt;&gt;&gt;)"
+                                              Command="{Binding Canvas.AddBinaryOperatorCommand}"
+                                              CommandParameter="{x:Static model:BinaryOperatorKind.UnsignedRightShift}" />
+                                </MenuItem>
+
                                 <MenuItem Header="Unary">
                                     <MenuItem Header="Not (!)"
                                               Command="{Binding Canvas.AddUnaryOperatorCommand}"
@@ -339,6 +454,10 @@
                                               CommandParameter="{x:Static model:UnaryOperatorKind.PostDecrement}" />
                                 </MenuItem>
 
+                                <MenuItem x:Name="CastMenuItem" Header="Cast" />
+                                <MenuItem Header="Is" Command="{Binding Canvas.AddIsNodeCommand}" />
+                                <MenuItem Header="As" Command="{Binding Canvas.AddAsNodeCommand}" />
+
                                 <MenuItem Header="Ternary"
                                           Command="{Binding Canvas.AddTernaryNodeCommand}" />
 
@@ -346,18 +465,17 @@
                                           Command="{Binding Canvas.AddNullCoalescingNodeCommand}" />
                             </MenuItem>
 
-                            <MenuItem Header="Objects and Members">
+                            <MenuItem Header="Objects and Members"
+                                      Foreground="{x:Static vm:NodeVisualPalette.MemberHeader}">
                                 <MenuItem Header="Construct Object" Command="{Binding Canvas.AddConstructObjectNodeCommand}" />
                                 <MenuItem Header="Invoke Method" Command="{Binding Canvas.AddInvokeMethodNodeCommand}" />
                                 <MenuItem Header="Member Access" Command="{Binding Canvas.AddMemberAccessNodeCommand}" />
                                 <MenuItem Header="Set Member" Command="{Binding Canvas.AddSetMemberNodeCommand}" />
-                                <MenuItem Header="Array Access" Command="{Binding Canvas.AddArrayAccessNodeCommand}" />
-                                <MenuItem x:Name="CastMenuItem" Header="Cast" />
-                                <MenuItem Header="Collection Add" Command="{Binding Canvas.AddCollectionAddNodeCommand}" />
-                                <MenuItem Header="Collection Remove" Command="{Binding Canvas.AddCollectionRemoveNodeCommand}" />
+                                <MenuItem x:Name="TypeReferenceMenuItem" Header="Type Reference" />
                             </MenuItem>
 
-                            <MenuItem Header="Advanced">
+                            <MenuItem Header="Advanced"
+                                      Foreground="{x:Static vm:NodeVisualPalette.AdvancedHeader}">
                                 <MenuItem Header="C# Statement" Command="{Binding Canvas.AddRawStatementNodeCommand}" />
                                 <MenuItem Header="C# Expression" Command="{Binding Canvas.AddRawExpressionNodeCommand}" />
                             </MenuItem>
@@ -373,6 +491,7 @@
                 <nodify:NodifyEditor.ItemTemplate>
                     <DataTemplate>
                         <nodes:Node Header="{Binding Title}"
+                                    HeaderBrush="{Binding HeaderBrush}"
                                     Input="{Binding Inputs}"
                                     Output="{Binding Outputs}">
                             <nodes:Node.Content>
@@ -383,15 +502,42 @@
                                              PlaceholderText="Literal value"
                                              ToolTip.Tip="Edit the literal value" />
 
-                                    <TextBox Text="{Binding SettingValue, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                             IsVisible="{Binding HasSettingEditor}"
-                                             Width="150"
-                                             AcceptsReturn="{Binding AcceptsReturn}"
-                                             TextWrapping="Wrap"
-                                             PlaceholderText="{Binding SettingLabel}"
-                                             KeyDown="NodeSettingTextBox_KeyDown"
-                                             LostFocus="NodeSettingTextBox_LostFocus"
-                                             ToolTip.Tip="{Binding SettingLabel}" />
+                                    <Grid>
+                                        <TextBlock Text="{Binding SettingValue}"
+                                                   IsVisible="{Binding IsInlineSettingLabelVisible}"
+                                                   PointerPressed="NodeSettingLabel_PointerPressed"
+                                                   ToolTip.Tip="{Binding SettingLabel}" />
+                                        <TextBox Text="{Binding SettingValue, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                 IsVisible="{Binding IsSettingEditorVisible}"
+                                                 Width="150"
+                                                 AcceptsReturn="{Binding AcceptsReturn}"
+                                                 TextWrapping="Wrap"
+                                                 PlaceholderText="{Binding SettingLabel}"
+                                                 KeyDown="NodeSettingTextBox_KeyDown"
+                                                 LostFocus="NodeSettingTextBox_LostFocus"
+                                                 ToolTip.Tip="{Binding SettingLabel}" />
+                                    </Grid>
+
+                                    <ComboBox ItemsSource="{Binding TypeOptions}"
+                                              SelectedItem="{Binding SettingValue, Mode=TwoWay}"
+                                              IsVisible="{Binding HasTypeReferenceSelector}"
+                                              Width="190"
+                                              PointerPressed="NodeSelector_PointerPressed"
+                                              SelectionChanged="NodeTypeReference_SelectionChanged"
+                                              ToolTip.Tip="Select the type to reference" />
+
+                                    <ComboBox ItemsSource="{Binding SymbolOptions}"
+                                              SelectedItem="{Binding SelectedSymbol, Mode=TwoWay}"
+                                              IsVisible="{Binding HasSymbolSelector}"
+                                              Width="190"
+                                              PointerPressed="NodeSelector_PointerPressed"
+                                              ToolTip.Tip="Select a member or method on the target type">
+                                        <ComboBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <TextBlock Text="{Binding DisplayName}" />
+                                            </DataTemplate>
+                                        </ComboBox.ItemTemplate>
+                                    </ComboBox>
 
                                     <StackPanel Orientation="Horizontal"
                                                 Spacing="4"
@@ -414,7 +560,8 @@
                                 <DataTemplate>
                                     <nodes:NodeInput Header="{Binding Name}"
                                                      Anchor="{Binding Anchor, Mode=OneWayToSource}"
-                                                     IsConnected="{Binding IsConnected}" />
+                                                     IsConnected="{Binding IsConnected}"
+                                                     ConnectorTemplate="{StaticResource TypedPortConnectorTemplate}" />
                                 </DataTemplate>
                             </nodes:Node.InputConnectorTemplate>
 
@@ -422,7 +569,8 @@
                                 <DataTemplate>
                                     <nodes:NodeOutput Header="{Binding Name}"
                                                       Anchor="{Binding Anchor, Mode=OneWayToSource}"
-                                                      IsConnected="{Binding IsConnected}" />
+                                                      IsConnected="{Binding IsConnected}"
+                                                      ConnectorTemplate="{StaticResource TypedPortConnectorTemplate}" />
                                 </DataTemplate>
                             </nodes:Node.OutputConnectorTemplate>
                         </nodes:Node>
@@ -441,6 +589,8 @@
                     <DataTemplate>
                         <connections:Connection Source="{Binding Source.Anchor}"
                                                  Target="{Binding Target.Anchor}"
+                                                 Stroke="{Binding Source.PortBrush}"
+                                                 StrokeThickness="2"
                                                  connections:BaseConnection.IsSelectable="True" />
                     </DataTemplate>
                 </nodify:NodifyEditor.ConnectionTemplate>

@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using CodeVisor.Core.Semantics;
 
 namespace CodeVisor.Core.Projection;
 
@@ -266,6 +267,13 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
             case ParenthesizedExpressionSyntax paren:
                 return ProjectExpression(paren.Expression);
 
+            case LiteralExpressionSyntax literal when literal.IsKind(SyntaxKind.NullLiteralExpression):
+                {
+                    GraphNode node = GraphNode.NullLiteral();
+                    graph.AddNode(node);
+                    return node;
+                }
+
             case LiteralExpressionSyntax literal:
                 {
                     TypeInfo info = semanticModel.GetTypeInfo(literal);
@@ -473,6 +481,12 @@ internal sealed class ProjectionContext(MethodGraph graph, SemanticModel semanti
             SyntaxKind.GreaterThanOrEqualExpression => BinaryOperatorKind.GreaterOrEqual,
             SyntaxKind.LogicalAndExpression => BinaryOperatorKind.And,
             SyntaxKind.LogicalOrExpression => BinaryOperatorKind.Or,
+            SyntaxKind.BitwiseAndExpression => BinaryOperatorKind.BitwiseAnd,
+            SyntaxKind.BitwiseOrExpression => BinaryOperatorKind.BitwiseOr,
+            SyntaxKind.ExclusiveOrExpression => BinaryOperatorKind.ExclusiveOr,
+            SyntaxKind.LeftShiftExpression => BinaryOperatorKind.LeftShift,
+            SyntaxKind.RightShiftExpression => BinaryOperatorKind.RightShift,
+            SyntaxKind.UnsignedRightShiftExpression => BinaryOperatorKind.UnsignedRightShift,
             _ => (BinaryOperatorKind)(-1)
         };
 
@@ -520,7 +534,7 @@ public sealed class CSharpProjector
             CSharpCompilation compilation = CSharpCompilation.Create(
                 assemblyName: "CodeVisorProjection",
                 syntaxTrees: [tree],
-                references: references ?? GetDefaultReferences(),
+                references: references ?? ClrTypeResolver.MetadataReferences,
                 options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
             List<Diagnostic> errors = [.. compilation.GetDiagnostics()
@@ -587,6 +601,7 @@ public sealed class CSharpProjector
             {
                 MemberDefinition member = typeDef.AddMember(MemberKind.Field, variable.Identifier.Text);
                 member.Access = access;
+                member.IsStatic = field.Modifiers.Any(SyntaxKind.StaticKeyword);
                 member.Type = type;
                 member.InitializerExpression = variable.Initializer?.Value.ToString();
             }
@@ -596,6 +611,7 @@ public sealed class CSharpProjector
         {
             MemberDefinition member = typeDef.AddMember(MemberKind.AutoProperty, prop.Identifier.Text);
             member.Access = MapAccess(prop.Modifiers);
+            member.IsStatic = prop.Modifiers.Any(SyntaxKind.StaticKeyword);
             member.Type = new TypeRef(prop.Type.ToString());
             member.InitializerExpression = prop.Initializer?.Value.ToString();
         }
@@ -629,6 +645,7 @@ public sealed class CSharpProjector
                 semanticModel: semanticModel);
 
             diagnostics.AddRange(StructuralValidator.Validate(graph));
+            graph.IsStatic = method.Modifiers.Any(SyntaxKind.StaticKeyword);
             typeDef.AddMethod(graph);
         }
 
@@ -683,7 +700,6 @@ public sealed class CSharpProjector
                 ctx.ConnectExec(entry, entryOut, retNode, ReturnPayload.ExecIn);
         }
 
-        graph.ApplySpineLayout();
         return graph;
     }
 
@@ -695,10 +711,4 @@ public sealed class CSharpProjector
         return AccessModifier.Private;
     }
 
-    private static IEnumerable<MetadataReference> GetDefaultReferences() =>
-    [
-        MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
-        MetadataReference.CreateFromFile(typeof(Console).Assembly.Location),
-        MetadataReference.CreateFromFile(typeof(Enumerable).Assembly.Location)
-    ];
 }

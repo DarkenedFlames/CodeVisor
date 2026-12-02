@@ -1,19 +1,29 @@
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.Threading;
 using Nodify.Avalonia;
 using CodeVisor.Desktop.ViewModels;
 using Avalonia.Platform.Storage;
 using CodeVisor.Core.Projection;
+using CodeVisor.Core.Persistence;
+using CodeVisor.Core.Model;
 using CommunityToolkit.Mvvm.Input;
 
 namespace CodeVisor.Desktop.Views;
 
 public partial class MainWindow : Window
 {
+    private bool _allowClose;
+    private TextBox? _activeInlineRenameEditor;
+
     public MainWindow()
     {
         InitializeComponent();
+        Deactivated += MainWindow_Deactivated;
+        Closing += MainWindow_Closing;
+        App.Projects.ShadowSaves.SnapshotSaved += ShadowSaves_SnapshotSaved;
+        App.Projects.ShadowSaves.SnapshotDeleted += ShadowSaves_SnapshotSaved;
     }
 
     public MainWindow(ProjectViewModel projectVm) : this()
@@ -76,12 +86,22 @@ public partial class MainWindow : Window
             }
 
             CastMenuItem.Items.Clear();
+            TypeReferenceMenuItem.Items.Clear();
             foreach (string typeName in ((ProjectViewModel)DataContext).ValueTypeNames)
             {
                 CastMenuItem.Items.Add(new MenuItem
                 {
                     Header = $"Cast to {typeName}",
                     Command = canvas.AddCastNodeCommand,
+                    CommandParameter = typeName
+                });
+            }
+            foreach (string typeName in ((ProjectViewModel)DataContext).TypeReferenceNames)
+            {
+                TypeReferenceMenuItem.Items.Add(new MenuItem
+                {
+                    Header = $"Reference {typeName}",
+                    Command = canvas.AddTypeReferenceNodeCommand,
                     CommandParameter = typeName
                 });
             }
@@ -113,12 +133,32 @@ public partial class MainWindow : Window
 
     private void NodeSettingTextBox_KeyDown(object? sender, KeyEventArgs e)
     {
+        if (e.Key == Key.Escape &&
+            sender is TextBox { DataContext: NodeViewModel node })
+        {
+            node.CancelSettingEdit();
+            e.Handled = true;
+            return;
+        }
+
         if (e.Key != Key.Enter ||
-            sender is not TextBox { DataContext: NodeViewModel node } ||
-            node.AcceptsReturn)
+            sender is not TextBox { DataContext: NodeViewModel settingNode } ||
+            settingNode.AcceptsReturn)
             return;
 
-        node.CommitSettingCommand.Execute(null);
+        settingNode.CommitSettingCommand.Execute(null);
+        e.Handled = true;
+    }
+
+    private void NodeSettingLabel_PointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (sender is not TextBlock { DataContext: NodeViewModel node, Parent: Grid grid })
+            return;
+
+        node.BeginSettingEditCommand.Execute(null);
+        TextBox editor = grid.Children.OfType<TextBox>().Single();
+        editor.Focus();
+        editor.SelectAll();
         e.Handled = true;
     }
 
@@ -126,6 +166,165 @@ public partial class MainWindow : Window
     {
         if (sender is TextBox { DataContext: NodeViewModel node })
             node.CommitSettingCommand.Execute(null);
+    }
+
+    private void NodeTypeReference_SelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (sender is ComboBox { DataContext: NodeViewModel node } &&
+            e.AddedItems.Count > 0)
+            node.CommitSettingCommand.Execute(null);
+    }
+
+    private static void NodeSelector_PointerPressed(object? sender, PointerPressedEventArgs e)
+        => e.Handled = true;
+
+    private void InlineRenameTextBlock_PointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (sender is not TextBlock { DataContext: { } item, Parent: Grid grid } textBlock ||
+            DataContext is not ProjectViewModel project)
+            return;
+
+        if (item is MethodGraph { IsConstructor: true })
+            return;
+
+        if (_activeInlineRenameEditor is { } activeEditor)
+            FinishInlineRename(activeEditor, commit: true);
+
+        SelectInlineRenameItem(project, item);
+        TextBox editor = grid.Children.OfType<TextBox>().Single();
+        editor.Text = GetInlineRenameName(item);
+        editor.Tag = true;
+        _activeInlineRenameEditor = editor;
+        textBlock.IsVisible = false;
+        editor.IsVisible = true;
+        editor.Focus();
+        editor.SelectAll();
+        e.Handled = true;
+    }
+
+    private void InlineRenameTextBox_KeyDown(object? sender, KeyEventArgs e)
+    {
+        if (sender is not TextBox editor)
+            return;
+
+        if (e.Key == Key.Escape)
+        {
+            FinishInlineRename(editor, commit: false);
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Enter)
+        {
+            FinishInlineRename(editor, commit: true);
+            e.Handled = true;
+        }
+    }
+
+    private void InlineRenameTextBox_LostFocus(object? sender, RoutedEventArgs e)
+    {
+        if (sender is TextBox editor)
+            FinishInlineRename(editor, commit: true);
+    }
+
+    private void FinishInlineRename(TextBox editor, bool commit)
+    {
+        if (editor.Tag is not true)
+            return;
+
+        editor.Tag = false;
+        if (ReferenceEquals(_activeInlineRenameEditor, editor))
+            _activeInlineRenameEditor = null;
+
+        object? item = editor.DataContext;
+        if (editor.Parent is Grid grid)
+        {
+            TextBlock? textBlock = grid.Children.OfType<TextBlock>().FirstOrDefault();
+            if (textBlock is not null)
+                textBlock.IsVisible = true;
+            editor.IsVisible = false;
+        }
+
+        if (commit && item is not null && DataContext is ProjectViewModel project)
+            CommitInlineRename(project, item, editor.Text ?? string.Empty);
+    }
+
+    private static void SelectInlineRenameItem(ProjectViewModel project, object item)
+    {
+        switch (item)
+        {
+            case TypeDefinition type:
+                project.SelectedType = type;
+                break;
+            case MemberDefinition member:
+                project.SelectedMember = member;
+                break;
+            case MethodGraph method:
+                project.SelectedMethod = method;
+                break;
+            case ParameterDefinition parameter:
+                project.SelectedParameter = parameter;
+                break;
+        }
+    }
+
+    private static string GetInlineRenameName(object item)
+        => item switch
+        {
+            TypeDefinition type => type.Name,
+            MemberDefinition member => member.Name,
+            MethodGraph method => method.Name,
+            ParameterDefinition parameter => parameter.Name,
+            _ => string.Empty
+        };
+
+    private static void CommitInlineRename(ProjectViewModel project, object item, string value)
+    {
+        switch (item)
+        {
+            case TypeDefinition type:
+                project.SelectedType = type;
+                project.SelectedTypeName = type.Name;
+                project.SelectedTypeNamespace = type.Namespace;
+                project.SelectedTypeBaseName = type.BaseType?.Name ?? string.Empty;
+                project.SelectedTypeName = value;
+                project.SaveTypeCommand.Execute(null);
+                if (project.SelectedTypeName != type.Name)
+                    project.SelectedTypeName = type.Name;
+                break;
+            case MemberDefinition member:
+                project.SelectedMember = member;
+                project.SelectedMemberName = member.Name;
+                project.SelectedMemberTypeName = member.Type.Name;
+                project.SelectedMemberKind = member.Kind;
+                project.SelectedMemberAccess = member.Access;
+                project.SelectedMemberIsStatic = member.IsStatic;
+                project.SelectedMemberInitializer = member.InitializerExpression ?? string.Empty;
+                project.SelectedMemberName = value;
+                project.SaveMemberCommand.Execute(null);
+                if (project.SelectedMemberName != member.Name)
+                    project.SelectedMemberName = member.Name;
+                break;
+            case MethodGraph method:
+                project.SelectedMethod = method;
+                project.SelectedMethodName = method.Name;
+                project.SelectedMethodReturnTypeName = method.ReturnType.Name;
+                project.SelectedMethodAccess = method.Access;
+                project.SelectedMethodIsStatic = method.IsStatic;
+                project.SelectedMethodIsConstructor = method.IsConstructor;
+                project.SelectedMethodName = value;
+                project.SaveMethodCommand.Execute(null);
+                if (project.SelectedMethodName != method.Name)
+                    project.SelectedMethodName = method.Name;
+                break;
+            case ParameterDefinition parameter:
+                project.SelectedParameter = parameter;
+                project.SelectedParameterName = parameter.Name;
+                project.SelectedParameterTypeName = parameter.Type.Name;
+                project.SelectedParameterName = value;
+                project.SaveParameterCommand.Execute(null);
+                if (project.SelectedParameterName != parameter.Name)
+                    project.SelectedParameterName = parameter.Name;
+                break;
+        }
     }
 
     private void NewProject_Click(object? sender, RoutedEventArgs e)
@@ -137,9 +336,6 @@ public partial class MainWindow : Window
 
     private async void OpenProject_Click(object? sender, RoutedEventArgs e)
     {
-        if (DataContext is not ProjectViewModel project)
-            return;
-
         IStorageProvider storage = StorageProvider;
         IReadOnlyList<IStorageFile> files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
         {
@@ -152,16 +348,7 @@ public partial class MainWindow : Window
             ]
         });
         if (files.Count == 1 && files[0].TryGetLocalPath() is { } path)
-        {
-            ProjectViewModel? opened = App.Projects.Open(path);
-            if (opened is not null)
-            {
-                DataContext = opened;
-                RefreshProjectMenus();
-            }
-            else if (DataContext is ProjectViewModel current)
-                current.StatusMessage = App.Projects.LastError ?? "The project could not be opened.";
-        }
+            await OpenProjectWithRecoveryAsync(path);
     }
 
     private void SaveProject_Click(object? sender, RoutedEventArgs e)
@@ -173,6 +360,32 @@ public partial class MainWindow : Window
             else
                 project.SaveProject();
         }
+    }
+
+    private async void AddAssemblyReference_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not ProjectViewModel project)
+            return;
+
+        IReadOnlyList<IStorageFile> files = await StorageProvider.OpenFilePickerAsync(
+            new FilePickerOpenOptions
+            {
+                Title = "Add Assembly Reference",
+                AllowMultiple = true,
+                FileTypeFilter =
+                [
+                    new FilePickerFileType("Assemblies") { Patterns = ["*.dll"] }
+                ]
+            });
+        foreach (IStorageFile file in files)
+            if (file.TryGetLocalPath() is { } path)
+                project.AddAssemblyReference(path);
+    }
+
+    private void RemoveAssemblyReference_Click(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is ProjectViewModel project)
+            project.RemoveSelectedAssemblyReference();
     }
 
     private async void SaveProjectAs_Click(object? sender, RoutedEventArgs e)
@@ -320,14 +533,142 @@ public partial class MainWindow : Window
                 Header = Path.GetFileName(path),
                 Command = new RelayCommand(() =>
                 {
-                    ProjectViewModel? opened = App.Projects.Open(path);
-                    if (opened is not null)
-                    {
-                        DataContext = opened;
-                        RefreshProjectMenus();
-                    }
+                    _ = OpenProjectWithRecoveryAsync(path);
                 })
             });
         }
+
+        RecoverProjectsMenu.Items.Clear();
+        foreach (ProjectShadowSnapshot snapshot in App.Projects.GetRecoverableSnapshots())
+        {
+            string title = snapshot.Project?.Name
+                ?? $"Invalid recovery snapshot ({Path.GetFileName(snapshot.Path)})";
+            RecoverProjectsMenu.Items.Add(new MenuItem
+            {
+                Header = $"{title} - {snapshot.LastWriteTimeUtc.ToLocalTime():g}",
+                IsEnabled = snapshot.Project is not null,
+                Command = new RelayCommand(() => RecoverSnapshot(snapshot))
+            });
+        }
+    }
+
+    private async Task OpenProjectWithRecoveryAsync(string path)
+    {
+        ProjectViewModel? opened = App.Projects.Open(path);
+        if (opened is null)
+        {
+            if (DataContext is ProjectViewModel current)
+                current.StatusMessage = App.Projects.LastError ?? "The project could not be opened.";
+            return;
+        }
+
+        DataContext = opened;
+        RefreshProjectMenus();
+        ProjectShadowSnapshot? snapshot = App.Projects.FindNewerSnapshot(opened);
+        if (snapshot is not null &&
+            await ConfirmRecoveryAsync(opened.ProjectName, snapshot.LastWriteTimeUtc))
+            RecoverSnapshot(snapshot, opened);
+    }
+
+    private async Task<bool> ConfirmRecoveryAsync(string projectName, DateTime lastWriteTimeUtc)
+    {
+        Window dialog = new()
+        {
+            Title = "Recover Autosaved Project",
+            Width = 430,
+            Height = 190,
+            CanResize = false,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner
+        };
+        Button recoverButton = new() { Content = "Recover Snapshot", IsDefault = true };
+        Button keepButton = new() { Content = "Keep Project File", IsCancel = true };
+        recoverButton.Click += (_, _) => dialog.Close(true);
+        keepButton.Click += (_, _) => dialog.Close(false);
+        dialog.Content = new StackPanel
+        {
+            Margin = new Avalonia.Thickness(18),
+            Spacing = 14,
+            Children =
+            {
+                new TextBlock
+                {
+                    Text = $"A newer autosaved snapshot is available for '{projectName}' " +
+                           $"({lastWriteTimeUtc.ToLocalTime():g}). Recover it?",
+                    TextWrapping = Avalonia.Media.TextWrapping.Wrap
+                },
+                new StackPanel
+                {
+                    Orientation = Avalonia.Layout.Orientation.Horizontal,
+                    HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right,
+                    Spacing = 8,
+                    Children = { recoverButton, keepButton }
+                }
+            }
+        };
+        return await dialog.ShowDialog<bool>(this);
+    }
+
+    private void RecoverSnapshot(ProjectShadowSnapshot snapshot, ProjectViewModel? target = null)
+    {
+        ProjectViewModel? recovered = target is null
+            ? App.Projects.OpenSnapshot(snapshot)
+            : App.Projects.RecoverSnapshot(target, snapshot) ? target : null;
+        if (recovered is null)
+            return;
+
+        DataContext = recovered;
+        RefreshProjectMenus();
+    }
+
+    private void ShadowSaves_SnapshotSaved(object? sender, EventArgs e)
+        => Dispatcher.UIThread.Post(RefreshProjectMenus);
+
+    private async void MainWindow_Deactivated(object? sender, EventArgs e)
+    {
+        await FlushPendingStateAsync();
+    }
+
+    private async void MainWindow_Closing(object? sender, WindowClosingEventArgs e)
+    {
+        if (_allowClose)
+            return;
+
+        e.Cancel = true;
+        if (!await FlushPendingStateAsync())
+            return;
+
+        _allowClose = true;
+        Close();
+    }
+
+    private async Task<bool> FlushPendingStateAsync()
+    {
+        List<Exception> errors = [];
+        try
+        {
+            await App.Projects.FlushShadowSavesAsync();
+        }
+        catch (AggregateException exception)
+        {
+            errors.AddRange(exception.Flatten().InnerExceptions);
+        }
+
+        try
+        {
+            await App.Projects.FlushWorkspaceStatesAsync();
+        }
+        catch (AggregateException exception)
+        {
+            errors.AddRange(exception.Flatten().InnerExceptions);
+        }
+
+        if (errors.Count == 0)
+            return true;
+
+        if (DataContext is ProjectViewModel project)
+            project.StatusMessage = string.Join(
+                Environment.NewLine,
+                errors.Select(exception => exception.Message));
+        return false;
     }
 }

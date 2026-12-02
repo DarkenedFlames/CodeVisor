@@ -15,7 +15,9 @@ public enum BinaryOperatorKind
 {
     Add, Subtract, Multiply, Divide,
     Equal, NotEqual, LessThan, GreaterThan, LessOrEqual, GreaterOrEqual,
-    And, Or
+    And, Or,
+    BitwiseAnd, BitwiseOr, ExclusiveOr,
+    LeftShift, RightShift, UnsignedRightShift
 }
 
 public enum UnaryOperatorKind
@@ -24,7 +26,10 @@ public enum UnaryOperatorKind
     PreIncrement, PreDecrement, PostIncrement, PostDecrement
 }
 
-public readonly record struct TypeRef(string Name)
+public readonly record struct TypeRef(
+    string Name,
+    Guid? ProjectTypeId = null,
+    string? ClrTypeIdentity = null)
 {
     public static readonly TypeRef Void = new("void");
     public static readonly TypeRef Int = new("int");
@@ -68,11 +73,56 @@ public readonly record struct PortDefinition(
 public class ScriptProject
 {
     private readonly List<TypeDefinition> _types = [];
+    private readonly List<string> _assemblyReferences = [];
     public Guid Id { get; set; } = Guid.NewGuid();
     public string Name { get; set; } = "NewProject";
     public IReadOnlyList<TypeDefinition> Types => _types;
+    public IReadOnlyList<string> AssemblyReferences => _assemblyReferences;
     public void AddType(TypeDefinition type) => _types.Add(type);
     public bool RemoveType(TypeDefinition type) => _types.Remove(type);
+
+    public bool AddAssemblyReference(string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        string fullPath = Path.GetFullPath(path);
+        if (!File.Exists(fullPath))
+            throw new FileNotFoundException($"Assembly reference '{fullPath}' does not exist.", fullPath);
+        if (_assemblyReferences.Contains(fullPath, StringComparer.OrdinalIgnoreCase))
+            return false;
+
+        _assemblyReferences.Add(fullPath);
+        return true;
+    }
+
+    public bool RemoveAssemblyReference(string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        string fullPath = Path.GetFullPath(path);
+        int index = _assemblyReferences.FindIndex(reference =>
+            string.Equals(reference, fullPath, StringComparison.OrdinalIgnoreCase));
+        if (index < 0)
+            return false;
+
+        _assemblyReferences.RemoveAt(index);
+        return true;
+    }
+}
+
+internal static class ModelCollectionOrdering
+{
+    public static bool Move<T>(List<T> items, T item, int targetIndex)
+    {
+        int currentIndex = items.IndexOf(item);
+        if (currentIndex < 0 ||
+            targetIndex < 0 ||
+            targetIndex >= items.Count ||
+            currentIndex == targetIndex)
+            return false;
+
+        items.RemoveAt(currentIndex);
+        items.Insert(targetIndex, item);
+        return true;
+    }
 }
 
 public class TypeDefinition
@@ -92,14 +142,19 @@ public class TypeDefinition
         return member;
     }
     public bool RemoveMember(MemberDefinition member) => _members.Remove(member);
+    public bool MoveMember(MemberDefinition member, int targetIndex)
+        => ModelCollectionOrdering.Move(_members, member, targetIndex);
     public MethodGraph AddMethod(MethodGraph method) { _methods.Add(method); return method; }
     public bool RemoveMethod(MethodGraph method) => _methods.Remove(method);
+    public bool MoveMethod(MethodGraph method, int targetIndex)
+        => ModelCollectionOrdering.Move(_methods, method, targetIndex);
 }
 
 public class MemberDefinition
 {
     public Guid Id { get; set; } = Guid.NewGuid();
     public AccessModifier Access { get; set; } = AccessModifier.Public;
+    public bool IsStatic { get; set; }
     public MemberKind Kind { get; set; } = MemberKind.Field;
     public TypeRef Type { get; set; } = TypeRef.Int;
     public string Name { get; set; } = "NewMember";
@@ -125,6 +180,7 @@ public partial class MethodGraph
 
     public Guid Id { get; set; } = Guid.NewGuid();
     public AccessModifier Access { get; set; } = AccessModifier.Public;
+    public bool IsStatic { get; set; }
     public bool IsConstructor { get; set; }
     public TypeRef ReturnType { get; set; } = TypeRef.Void;
     public string Name { get; set; } = "Execute";
@@ -146,14 +202,14 @@ public partial class MethodGraph
             IsConstructor = isConstructor
         };
         GraphNode entry = GraphNode.Create(new EntryPayload());
-        entry.X = 80;
-        entry.Y = 120;
         graph.AddNode(entry);
         return graph;
     }
 
     public void AddParameter(ParameterDefinition parameter) => _parameters.Add(parameter);
     public bool RemoveParameter(ParameterDefinition parameter) => _parameters.Remove(parameter);
+    public bool MoveParameter(ParameterDefinition parameter, int targetIndex)
+        => ModelCollectionOrdering.Move(_parameters, parameter, targetIndex);
     public bool AddNode(GraphNode node)
     {
         ArgumentNullException.ThrowIfNull(node);
@@ -200,8 +256,6 @@ public partial class NodePort
 public partial class GraphNode
 {
     public Guid Id { get; set; } = Guid.NewGuid();
-    public float X { get; set; }
-    public float Y { get; set; }
     public required INodePayload Payload { get; set; }
     private List<NodePort> _ports = [];
     public IReadOnlyList<NodePort> Ports => _ports;
@@ -214,6 +268,17 @@ public partial class GraphNode
 
     public static GraphNode Create(INodePayload payload)
     {
+        payload = payload switch
+        {
+            ForEachLoopPayload loop when loop.VariableId is null || loop.VariableId == Guid.Empty =>
+                loop with { VariableId = Guid.NewGuid() },
+            DeclareVariablePayload declaration when
+                declaration.VariableId is null || declaration.VariableId == Guid.Empty =>
+                declaration with { VariableId = Guid.NewGuid() },
+            ForLoopPayload loop when loop.VariableId is null || loop.VariableId == Guid.Empty =>
+                loop with { VariableId = Guid.NewGuid() },
+            _ => payload
+        };
         GraphNode node = new() { Payload = payload };
         node.ReconcilePorts();
         return node;
@@ -223,10 +288,15 @@ public partial class GraphNode
     public static GraphNode Return(bool hasReturnValue) => Create(new ReturnPayload(hasReturnValue));
     public static GraphNode IfBranch() => Create(new IfBranchPayload());
     public static GraphNode WhileLoop() => Create(new WhileLoopPayload());
-    public static GraphNode ForEachLoop(TypeRef elementType, string itemName) => Create(new ForEachLoopPayload(elementType, itemName));
-    public static GraphNode DeclareVariable(TypeRef type, string name) => Create(new DeclareVariablePayload(type, name));
-    public static GraphNode GetVariable(string name) => Create(new GetVariablePayload(name));
-    public static GraphNode SetVariable(string name) => Create(new SetVariablePayload(name));
+    public static GraphNode ForEachLoop(TypeRef elementType, string itemName) =>
+        Create(new ForEachLoopPayload(elementType, itemName, Guid.NewGuid()));
+    public static GraphNode DeclareVariable(TypeRef type, string name) =>
+        Create(new DeclareVariablePayload(type, name, Guid.NewGuid()));
+    public static GraphNode GetVariable(string name, Guid? variableId = null) =>
+        Create(new GetVariablePayload(name, variableId));
+    public static GraphNode SetVariable(string name, Guid? variableId = null) =>
+        Create(new SetVariablePayload(name, variableId));
+    public static GraphNode NullLiteral() => Create(new NullLiteralPayload());
     public static GraphNode Literal(TypeRef type, string rawLiteral) => Create(new LiteralPayload(type, rawLiteral));
     public static GraphNode ListLiteral(TypeRef elementType) => Create(new ListLiteralPayload(elementType));
     public static GraphNode BinaryOperator(BinaryOperatorKind op) => Create(new BinaryOperatorPayload(op));
@@ -238,11 +308,15 @@ public partial class GraphNode
     public static GraphNode Ternary() => Create(new TernaryPayload());
     public static GraphNode NullCoalescing() => Create(new NullCoalescingPayload());
     public static GraphNode Cast(TypeRef targetType) => Create(new CastPayload(targetType));
+    public static GraphNode TypeReference(TypeRef type) => Create(new TypeReferencePayload(type));
+    public static GraphNode Is() => Create(new IsPayload());
+    public static GraphNode As() => Create(new AsPayload());
     public static GraphNode ArrayLiteral(TypeRef elementType) => Create(new ArrayLiteralPayload(elementType));
     public static GraphNode ArrayAccess() => Create(new ArrayAccessPayload());
     public static GraphNode CollectionAdd() => Create(new CollectionAddPayload());
     public static GraphNode CollectionRemove() => Create(new CollectionRemovePayload());
-    public static GraphNode ForLoop(string indexName) => Create(new ForLoopPayload(indexName));
+    public static GraphNode ForLoop(string indexName) =>
+        Create(new ForLoopPayload(indexName, Guid.NewGuid()));
     public static GraphNode DoWhileLoop() => Create(new DoWhileLoopPayload());
     public static GraphNode Break() => Create(new BreakPayload());
     public static GraphNode Continue() => Create(new ContinuePayload());
@@ -309,6 +383,7 @@ public class GraphEdge
 [JsonDerivedType(typeof(DeclareVariablePayload), "declareVar")]
 [JsonDerivedType(typeof(GetVariablePayload), "getVar")]
 [JsonDerivedType(typeof(SetVariablePayload), "setVar")]
+[JsonDerivedType(typeof(NullLiteralPayload), "nullLiteral")]
 [JsonDerivedType(typeof(LiteralPayload), "literal")]
 [JsonDerivedType(typeof(ListLiteralPayload), "list")]
 [JsonDerivedType(typeof(BinaryOperatorPayload), "binaryOp")]
@@ -320,6 +395,9 @@ public class GraphEdge
 [JsonDerivedType(typeof(TernaryPayload), "ternary")]
 [JsonDerivedType(typeof(NullCoalescingPayload), "nullCoalesce")]
 [JsonDerivedType(typeof(CastPayload), "cast")]
+[JsonDerivedType(typeof(TypeReferencePayload), "typeReference")]
+[JsonDerivedType(typeof(IsPayload), "is")]
+[JsonDerivedType(typeof(AsPayload), "as")]
 [JsonDerivedType(typeof(ArrayLiteralPayload), "arrayLiteral")]
 [JsonDerivedType(typeof(ArrayAccessPayload), "arrayAccess")]
 [JsonDerivedType(typeof(CollectionAddPayload), "collectionAdd")]
@@ -365,6 +443,15 @@ public interface ICollectionPayload : INodePayload
 public interface IDeclaredVariablePayload : INodePayload
 {
     string? DeclaredVariableName { get; }
+    Guid? VariableId { get; }
+}
+
+public interface IReferencedVariablePayload : INodePayload
+{
+    string VariableName { get; }
+    Guid? VariableId { get; }
+    INodePayload WithVariableId(Guid? variableId);
+    INodePayload WithVariableName(string variableName);
 }
 
 public interface IReferencedTypePayload : INodePayload
@@ -456,7 +543,10 @@ public sealed record WhileLoopPayload : NodePayloadBase, IExecutionContinuationP
     public override string Title => "While Loop";
 }
 
-public sealed record ForEachLoopPayload(TypeRef ElementType, string ItemVariableName) : NodePayloadBase,
+public sealed record ForEachLoopPayload(
+    TypeRef ElementType,
+    string ItemVariableName,
+    Guid? VariableId = null) : NodePayloadBase,
     IPrimaryDataOutputPayload, IExecutionContinuationPayload, IEditableSettingPayload,
     IDeclaredVariablePayload, IReferencedTypePayload
 {
@@ -481,7 +571,10 @@ public sealed record ForEachLoopPayload(TypeRef ElementType, string ItemVariable
         => ElementType == oldType ? this with { ElementType = newType } : this;
 }
 
-public sealed record DeclareVariablePayload(TypeRef Type, string VariableName) : NodePayloadBase,
+public sealed record DeclareVariablePayload(
+    TypeRef Type,
+    string VariableName,
+    Guid? VariableId = null) : NodePayloadBase,
     IExecutionContinuationPayload, IEditableSettingPayload, IDeclaredVariablePayload, IReferencedTypePayload
 {
     public static readonly PortKey ExecIn = PortKey.ExecIn();
@@ -502,8 +595,10 @@ public sealed record DeclareVariablePayload(TypeRef Type, string VariableName) :
         => Type == oldType ? this with { Type = newType } : this;
 }
 
-public sealed record GetVariablePayload(string VariableName) : NodePayloadBase,
-    IPrimaryDataOutputPayload, IEditableSettingPayload
+public sealed record GetVariablePayload(
+    string VariableName,
+    Guid? VariableId = null) : NodePayloadBase,
+    IPrimaryDataOutputPayload, IEditableSettingPayload, IReferencedVariablePayload
 {
     public static readonly PortKey Value = PortKey.DataOut("Value");
     public override PortKey? PrimaryDataOut => Value;
@@ -513,10 +608,14 @@ public sealed record GetVariablePayload(string VariableName) : NodePayloadBase,
     public override NodeSettingKind SettingKind => NodeSettingKind.Identifier;
     public override string SettingValue => VariableName;
     public override INodePayload WithSettingValue(string value) => this with { VariableName = value };
+    public INodePayload WithVariableId(Guid? variableId) => this with { VariableId = variableId };
+    public INodePayload WithVariableName(string variableName) => this with { VariableName = variableName };
 }
 
-public sealed record SetVariablePayload(string VariableName) : NodePayloadBase,
-    IExecutionContinuationPayload, IEditableSettingPayload
+public sealed record SetVariablePayload(
+    string VariableName,
+    Guid? VariableId = null) : NodePayloadBase,
+    IExecutionContinuationPayload, IEditableSettingPayload, IReferencedVariablePayload
 {
     public static readonly PortKey ExecIn = PortKey.ExecIn();
     public static readonly PortKey ExecOut = PortKey.ExecOut();
@@ -530,6 +629,16 @@ public sealed record SetVariablePayload(string VariableName) : NodePayloadBase,
     public override NodeSettingKind SettingKind => NodeSettingKind.Identifier;
     public override string SettingValue => VariableName;
     public override INodePayload WithSettingValue(string value) => this with { VariableName = value };
+    public INodePayload WithVariableId(Guid? variableId) => this with { VariableId = variableId };
+    public INodePayload WithVariableName(string variableName) => this with { VariableName = variableName };
+}
+
+public sealed record NullLiteralPayload : NodePayloadBase, IPrimaryDataOutputPayload
+{
+    public static readonly PortKey Value = PortKey.DataOut("Value");
+    public override PortKey? PrimaryDataOut => Value;
+    public override IReadOnlyList<PortDefinition> PortDefinitions => [new(Value)];
+    public override string Title => "null";
 }
 
 public sealed record LiteralPayload(TypeRef Type, string RawLiteral) : NodePayloadBase,
@@ -617,7 +726,10 @@ public sealed record ListLiteralPayload(TypeRef ElementType, int ItemCount = 0) 
 public sealed record InvokeMethodPayload(
     string MethodName,
     TypeRef? StaticTargetType = null,
-    int ArgumentCount = 0) : NodePayloadBase,
+    int ArgumentCount = 0,
+    Guid? MethodId = null,
+    string? MethodSymbolKey = null,
+    TypeRef? ReturnType = null) : NodePayloadBase,
     IPrimaryDataOutputPayload, IExecutionContinuationPayload, IEditableSettingPayload, IReferencedTypePayload
 {
     public static readonly PortKey ExecIn = PortKey.ExecIn();
@@ -650,13 +762,22 @@ public sealed record InvokeMethodPayload(
     public override NodeSettingKind SettingKind => NodeSettingKind.Identifier;
     public override string SettingValue => MethodName;
     public override IEnumerable<TypeRef> ReferencedTypes
-        => StaticTargetType is { } type ? [type] : [];
+        => new[] { StaticTargetType, ReturnType }.OfType<TypeRef>();
     public override INodePayload WithSettingValue(string value) => this with { MethodName = value };
     public override INodePayload ReplaceTypeReference(TypeRef oldType, TypeRef newType)
-        => StaticTargetType == oldType ? this with { StaticTargetType = newType } : this;
+        => this with
+        {
+            StaticTargetType = StaticTargetType == oldType ? newType : StaticTargetType,
+            ReturnType = ReturnType == oldType ? newType : ReturnType
+        };
 }
 
-public sealed record MemberAccessPayload(string MemberName, TypeRef? StaticTargetType = null) : NodePayloadBase,
+public sealed record MemberAccessPayload(
+    string MemberName,
+    TypeRef? StaticTargetType = null,
+    Guid? MemberId = null,
+    string? MemberSymbolKey = null,
+    TypeRef? MemberType = null) : NodePayloadBase,
     IPrimaryDataOutputPayload, IEditableSettingPayload, IReferencedTypePayload
 {
     public static readonly PortKey Target = PortKey.DataIn("Target");
@@ -677,13 +798,21 @@ public sealed record MemberAccessPayload(string MemberName, TypeRef? StaticTarge
     public override NodeSettingKind SettingKind => NodeSettingKind.Identifier;
     public override string SettingValue => MemberName;
     public override IEnumerable<TypeRef> ReferencedTypes
-        => StaticTargetType is { } type ? [type] : [];
+        => new[] { StaticTargetType, MemberType }.OfType<TypeRef>();
     public override INodePayload WithSettingValue(string value) => this with { MemberName = value };
     public override INodePayload ReplaceTypeReference(TypeRef oldType, TypeRef newType)
-        => StaticTargetType == oldType ? this with { StaticTargetType = newType } : this;
+        => this with
+        {
+            StaticTargetType = StaticTargetType == oldType ? newType : StaticTargetType,
+            MemberType = MemberType == oldType ? newType : MemberType
+        };
 }
 
-public sealed record SetMemberPayload(string MemberName, TypeRef? StaticTargetType = null) : NodePayloadBase,
+public sealed record SetMemberPayload(
+    string MemberName,
+    TypeRef? StaticTargetType = null,
+    Guid? MemberId = null,
+    string? MemberSymbolKey = null) : NodePayloadBase,
     IExecutionContinuationPayload, IEditableSettingPayload, IReferencedTypePayload
 {
     public static readonly PortKey ExecIn = PortKey.ExecIn();
@@ -763,6 +892,44 @@ public sealed record CastPayload(TypeRef TargetType) : NodePayloadBase,
     public override IEnumerable<TypeRef> ReferencedTypes => [TargetType];
 }
 
+public sealed record TypeReferencePayload(TypeRef Type) : NodePayloadBase,
+    IPrimaryDataOutputPayload, IEditableSettingPayload, IReferencedTypePayload
+{
+    public static readonly PortKey Value = PortKey.DataOut("Type");
+    public override PortKey? PrimaryDataOut => Value;
+    public override IReadOnlyList<PortDefinition> PortDefinitions => [new(Value)];
+    public override string Title => $"Type: {Type}";
+    public override string SettingLabel => "Type";
+    public override NodeSettingKind SettingKind => NodeSettingKind.TypeName;
+    public override string SettingValue => Type.Name;
+    public override IEnumerable<TypeRef> ReferencedTypes => [Type];
+    public override INodePayload WithSettingValue(string value) => this with { Type = new TypeRef(value) };
+    public override INodePayload ReplaceTypeReference(TypeRef oldType, TypeRef newType)
+        => Type == oldType ? this with { Type = newType } : this;
+}
+
+public sealed record IsPayload : NodePayloadBase, IPrimaryDataOutputPayload
+{
+    public static readonly PortKey Value = PortKey.DataIn("Value");
+    public static readonly PortKey Type = PortKey.DataIn("Type");
+    public static readonly PortKey Result = PortKey.DataOut("Result");
+    public override PortKey? PrimaryDataOut => Result;
+    public override IReadOnlyList<PortDefinition> PortDefinitions =>
+        [new(Value, true), new(Type, true), new(Result)];
+    public override string Title => "Is";
+}
+
+public sealed record AsPayload : NodePayloadBase, IPrimaryDataOutputPayload
+{
+    public static readonly PortKey Value = PortKey.DataIn("Value");
+    public static readonly PortKey Type = PortKey.DataIn("Type");
+    public static readonly PortKey Result = PortKey.DataOut("Result");
+    public override PortKey? PrimaryDataOut => Result;
+    public override IReadOnlyList<PortDefinition> PortDefinitions =>
+        [new(Value, true), new(Type, true), new(Result)];
+    public override string Title => "As";
+}
+
 public sealed record ArrayLiteralPayload(TypeRef ElementType, int ItemCount = 0) : NodePayloadBase,
     IPrimaryDataOutputPayload, ICollectionPayload, IReferencedTypePayload
 {
@@ -821,7 +988,10 @@ public sealed record CollectionRemovePayload : NodePayloadBase, IExecutionContin
     public override string Title => "Collection Remove";
 }
 
-public sealed record ForLoopPayload(string IndexVariableName) : NodePayloadBase, IExecutionContinuationPayload, IEditableSettingPayload, IDeclaredVariablePayload
+public sealed record ForLoopPayload(
+    string IndexVariableName,
+    Guid? VariableId = null) : NodePayloadBase, IExecutionContinuationPayload,
+    IEditableSettingPayload, IDeclaredVariablePayload
 {
     public static readonly PortKey ExecIn = PortKey.ExecIn();
     public static readonly PortKey Initial = PortKey.DataIn("Initial");

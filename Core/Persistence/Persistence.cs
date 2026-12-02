@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using CodeVisor.Core.Semantics;
 
 namespace CodeVisor.Core.Persistence;
 
@@ -11,11 +12,18 @@ public sealed class ProjectFileException(string message, Exception? inner = null
 
 public sealed class CodeVisorProjectFile
 {
-    public int SchemaVersion { get; set; } = 1;
+    public int SchemaVersion { get; set; } = 6;
     public Guid ProjectId { get; set; }
     public string Name { get; set; } = "NewProject";
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RecoverySourcePath { get; set; }
+    public List<string> AssemblyReferences { get; set; } = [];
     public List<ProjectTypeFileDto> Types { get; set; } = [];
 }
+
+public sealed record ProjectLoadResult(
+    ScriptProject Project,
+    WorkspaceProjectState LegacyWorkspaceState);
 
 public sealed class ProjectTypeFileDto
 {
@@ -31,6 +39,7 @@ public sealed class MemberFileDto
 {
     public Guid Id { get; set; }
     public AccessModifier Access { get; set; }
+    public bool IsStatic { get; set; }
     public MemberKind Kind { get; set; }
     public TypeRef Type { get; set; }
     public string Name { get; set; } = "NewMember";
@@ -41,6 +50,7 @@ public sealed class MethodFileDto
 {
     public Guid Id { get; set; }
     public AccessModifier Access { get; set; }
+    public bool IsStatic { get; set; }
     public bool IsConstructor { get; set; }
     public TypeRef ReturnType { get; set; }
     public string Name { get; set; } = "Execute";
@@ -59,7 +69,9 @@ public sealed class ParameterFileDto
 public sealed class NodeFileDto
 {
     public Guid Id { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public float X { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public float Y { get; set; }
     public JsonElement Payload { get; set; }
     public List<PortFileDto> Ports { get; set; } = [];
@@ -86,13 +98,32 @@ public static class CodeVisorProjectStore
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
+        PropertyNameCaseInsensitive = true,
         Converters = { new JsonStringEnumConverter() }
     };
 
     public static void Save(ScriptProject project, string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
-        CodeVisorProjectFile dto = ToDto(project);
+        SaveSerialized(Serialize(project, projectFilePath: path), path);
+    }
+
+    internal static string Serialize(
+        ScriptProject project,
+        string? recoverySourcePath = null,
+        string? projectFilePath = null)
+    {
+        new ProjectTypeResolver(project.Types).BindKnownReferences();
+        CodeVisorProjectFile dto = ToDto(project, projectFilePath);
+        dto.RecoverySourcePath = recoverySourcePath;
+        ValidateDto(dto);
+        return JsonSerializer.Serialize(dto, JsonOptions);
+    }
+
+    internal static void SaveSerialized(string json, string path)
+    {
+        ArgumentNullException.ThrowIfNull(json);
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
         string? directory = Path.GetDirectoryName(path);
         if (!string.IsNullOrWhiteSpace(directory))
             Directory.CreateDirectory(directory);
@@ -100,7 +131,7 @@ public static class CodeVisorProjectStore
         string tempPath = path + ".tmp";
         try
         {
-            File.WriteAllText(tempPath, JsonSerializer.Serialize(dto, JsonOptions));
+            File.WriteAllText(tempPath, json);
             if (File.Exists(path))
                 File.Replace(tempPath, path, null);
             else
@@ -118,6 +149,9 @@ public static class CodeVisorProjectStore
     }
 
     public static ScriptProject Load(string path)
+        => LoadWithWorkspaceState(path).Project;
+
+    public static ProjectLoadResult LoadWithWorkspaceState(string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         if (!File.Exists(path))
@@ -138,14 +172,17 @@ public static class CodeVisorProjectStore
                 if (!versionElement.TryGetInt32(out schemaVersion))
                     throw new ProjectFileException("The project file schema version is invalid.");
             }
-            if (schemaVersion is not (0 or 1))
+            if (schemaVersion is not (0 or 1 or 2 or 3 or 4 or 5 or 6))
                 throw new ProjectFileException($"Unsupported project schema version {schemaVersion}.");
 
             CodeVisorProjectFile dto = JsonSerializer.Deserialize<CodeVisorProjectFile>(
                 root.GetRawText(),
                 JsonOptions) ?? throw new ProjectFileException("The project file is empty.");
             ValidateDto(dto);
-            return FromDto(dto);
+            string referenceBasePath = dto.RecoverySourcePath ?? path;
+            return new ProjectLoadResult(
+                FromDto(dto, referenceBasePath),
+                GetLegacyWorkspaceState(dto, schemaVersion));
         }
         catch (ProjectFileException)
         {
@@ -173,10 +210,12 @@ public static class CodeVisorProjectStore
         }
     }
 
-    private static CodeVisorProjectFile ToDto(ScriptProject project) => new()
+    private static CodeVisorProjectFile ToDto(ScriptProject project, string? projectFilePath) => new()
     {
         ProjectId = project.Id,
         Name = project.Name,
+        AssemblyReferences = [.. project.AssemblyReferences.Select(reference =>
+            GetSerializedAssemblyReference(reference, projectFilePath))],
         Types = [.. project.Types.Select(type => new ProjectTypeFileDto
         {
             Id = type.Id,
@@ -187,6 +226,7 @@ public static class CodeVisorProjectStore
             {
                 Id = member.Id,
                 Access = member.Access,
+                IsStatic = member.IsStatic,
                 Kind = member.Kind,
                 Type = member.Type,
                 Name = member.Name,
@@ -200,6 +240,7 @@ public static class CodeVisorProjectStore
     {
         Id = method.Id,
         Access = method.Access,
+        IsStatic = method.IsStatic,
         IsConstructor = method.IsConstructor,
         ReturnType = method.ReturnType,
         Name = method.Name,
@@ -212,8 +253,6 @@ public static class CodeVisorProjectStore
         Nodes = [.. method.Nodes.Select(node => new NodeFileDto
         {
             Id = node.Id,
-            X = node.X,
-            Y = node.Y,
             Payload = JsonSerializer.SerializeToElement(node.Payload, JsonOptions),
             Ports = [.. node.Ports.Select(port => new PortFileDto
             {
@@ -236,25 +275,75 @@ public static class CodeVisorProjectStore
     {
         if (string.IsNullOrWhiteSpace(dto.Name))
             dto.Name = "ImportedProject";
+        dto.AssemblyReferences ??= [];
+        HashSet<string> assemblyReferences = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string? reference in dto.AssemblyReferences)
+            if (string.IsNullOrWhiteSpace(reference) || !assemblyReferences.Add(reference))
+                throw new ProjectFileException(
+                    "The project contains an empty or duplicated assembly reference.");
         dto.Types ??= [];
+        HashSet<Guid> identifiers = [];
+        ValidateIdentifier(dto.ProjectId, "project", identifiers);
         foreach (ProjectTypeFileDto type in dto.Types)
         {
-            ArgumentNullException.ThrowIfNull(type);
+            if (type is null)
+                throw new ProjectFileException("The project contains a missing type.");
+            ValidateIdentifier(type.Id, "type", identifiers);
             type.Members ??= [];
             type.Methods ??= [];
+            foreach (MemberFileDto member in type.Members)
+            {
+                if (member is null)
+                    throw new ProjectFileException("A type contains a missing member.");
+                ValidateIdentifier(member.Id, "member", identifiers);
+            }
             foreach (MethodFileDto method in type.Methods)
             {
-                ArgumentNullException.ThrowIfNull(method);
+                if (method is null)
+                    throw new ProjectFileException("A type contains a missing method.");
+                ValidateIdentifier(method.Id, "method", identifiers);
                 method.Parameters ??= [];
                 method.Nodes ??= [];
                 method.Edges ??= [];
+                HashSet<Guid> methodPortIds = [];
+                foreach (ParameterFileDto parameter in method.Parameters)
+                {
+                    if (parameter is null)
+                        throw new ProjectFileException("A method contains a missing parameter.");
+                    ValidateIdentifier(parameter.Id, "parameter", identifiers);
+                }
                 foreach (NodeFileDto node in method.Nodes)
                 {
-                    ArgumentNullException.ThrowIfNull(node);
+                    if (node is null)
+                        throw new ProjectFileException("A method contains a missing node.");
+                    ValidateIdentifier(node.Id, "node", identifiers);
                     node.Ports ??= [];
+                    foreach (PortFileDto port in node.Ports)
+                    {
+                        if (port is null)
+                            throw new ProjectFileException("A node contains a missing port.");
+                        ValidateIdentifier(port.Id, "port", identifiers);
+                        methodPortIds.Add(port.Id);
+                    }
+                }
+                foreach (EdgeFileDto edge in method.Edges)
+                {
+                    if (edge is null)
+                        throw new ProjectFileException("A method contains a missing edge.");
+                    ValidateIdentifier(edge.Id, "edge", identifiers);
+                    if (!methodPortIds.Contains(edge.SourcePortId) ||
+                        !methodPortIds.Contains(edge.TargetPortId))
+                        throw new ProjectFileException(
+                            $"Method '{method.Id}' contains an edge connected to a missing port.");
                 }
             }
         }
+    }
+
+    private static void ValidateIdentifier(Guid id, string kind, HashSet<Guid> identifiers)
+    {
+        if (id == Guid.Empty || !identifiers.Add(id))
+            throw new ProjectFileException($"The project contains a missing or duplicated {kind} ID.");
     }
 
     private static INodePayload DeserializePayload(JsonElement payload)
@@ -286,6 +375,8 @@ public static class CodeVisorProjectStore
                 ?? throw new ProjectFileException("The variable payload is malformed."),
             "setVar" => payload.Deserialize<SetVariablePayload>(JsonOptions)
                 ?? throw new ProjectFileException("The variable payload is malformed."),
+            "nullLiteral" => payload.Deserialize<NullLiteralPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The null-literal payload is malformed."),
             "literal" => payload.Deserialize<LiteralPayload>(JsonOptions)
                 ?? throw new ProjectFileException("The literal payload is malformed."),
             "list" => payload.Deserialize<ListLiteralPayload>(JsonOptions)
@@ -308,6 +399,12 @@ public static class CodeVisorProjectStore
                 ?? throw new ProjectFileException("The null-coalescing payload is malformed."),
             "cast" => payload.Deserialize<CastPayload>(JsonOptions)
                 ?? throw new ProjectFileException("The cast payload is malformed."),
+            "typeReference" => payload.Deserialize<TypeReferencePayload>(JsonOptions)
+                ?? throw new ProjectFileException("The type-reference payload is malformed."),
+            "is" => payload.Deserialize<IsPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The is payload is malformed."),
+            "as" => payload.Deserialize<AsPayload>(JsonOptions)
+                ?? throw new ProjectFileException("The as payload is malformed."),
             "arrayLiteral" => payload.Deserialize<ArrayLiteralPayload>(JsonOptions)
                 ?? throw new ProjectFileException("The array payload is malformed."),
             "arrayAccess" => payload.Deserialize<ArrayAccessPayload>(JsonOptions)
@@ -333,13 +430,38 @@ public static class CodeVisorProjectStore
         };
     }
 
-    private static ScriptProject FromDto(CodeVisorProjectFile dto)
+    private static WorkspaceProjectState GetLegacyWorkspaceState(
+        CodeVisorProjectFile dto,
+        int schemaVersion)
     {
+        WorkspaceProjectState workspace = WorkspaceProjectState.Create(dto.ProjectId);
+        if (schemaVersion >= 2)
+            return workspace;
+
+        foreach (MethodFileDto method in dto.Types
+                     .SelectMany(type => type.Methods ?? []))
+        {
+            NodeFileDto[] nodes = [.. method.Nodes ?? []];
+            if (!nodes.Any(node => node.X != 0 || node.Y != 0))
+                continue;
+
+            MethodWorkspaceState methodState = workspace.GetMethod(method.Id);
+            foreach (NodeFileDto node in nodes)
+                methodState.NodePositions[node.Id] = new WorkspacePoint(node.X, node.Y);
+        }
+        return workspace;
+    }
+
+    private static ScriptProject FromDto(CodeVisorProjectFile dto, string referenceBasePath)
+    {
+        string[] assemblyReferences = LoadAssemblyReferences(dto.AssemblyReferences, referenceBasePath);
         ScriptProject project = new()
         {
             Name = dto.Name,
             Id = dto.ProjectId
         };
+        foreach (string reference in assemblyReferences)
+            project.AddAssemblyReference(reference);
         foreach (ProjectTypeFileDto typeDto in dto.Types ?? [])
         {
             TypeDefinition type = new()
@@ -355,6 +477,7 @@ public static class CodeVisorProjectStore
                 MemberDefinition member = type.Members[^1];
                 member.Id = memberDto.Id;
                 member.Access = memberDto.Access;
+                member.IsStatic = memberDto.IsStatic;
                 member.Type = memberDto.Type;
                 member.InitializerExpression = memberDto.InitializerExpression;
             }
@@ -364,6 +487,7 @@ public static class CodeVisorProjectStore
                 {
                     Id = methodDto.Id,
                     Access = methodDto.Access,
+                    IsStatic = methodDto.IsStatic,
                     IsConstructor = methodDto.IsConstructor,
                     ReturnType = methodDto.ReturnType,
                     Name = methodDto.Name
@@ -381,27 +505,39 @@ public static class CodeVisorProjectStore
                 {
                     GraphNode node = GraphNode.Create(DeserializePayload(nodeDto.Payload));
                     node.Id = nodeDto.Id;
-                    node.X = nodeDto.X;
-                    node.Y = nodeDto.Y;
+                    HashSet<(string Name, PortDirection Direction, PortCategory Category)> restoredKeys = [];
                     foreach (PortFileDto portDto in nodeDto.Ports)
                     {
+                        var key = (portDto.Name, portDto.Direction, portDto.Category);
+                        if (!restoredKeys.Add(key))
+                            throw new ProjectFileException(
+                                $"Node '{nodeDto.Id}' contains a duplicate port key.");
                         NodePort? port = node.Ports.FirstOrDefault(candidate =>
-                            candidate.Name == portDto.Name &&
-                            candidate.Direction == portDto.Direction &&
-                            candidate.Category == portDto.Category);
-                        port?.Id = portDto.Id;
+                            candidate.Name == key.Name &&
+                            candidate.Direction == key.Direction &&
+                            candidate.Category == key.Category);
+                        if (port is null)
+                            throw new ProjectFileException(
+                                $"Node '{nodeDto.Id}' contains a port key not defined by its payload.");
+                        port.Id = portDto.Id;
                     }
-                    method.AddNode(node);
+                    if (!method.AddNode(node))
+                        throw new ProjectFileException(
+                            $"Method '{methodDto.Id}' contains more than one entry node.");
                 }
                 if (!method.Nodes.Any(node => node.Payload is EntryPayload))
                 {
                     GraphNode entry = GraphNode.Entry();
-                    entry.X = 80;
-                    entry.Y = 120;
                     method.AddNode(entry);
                 }
+                HashSet<Guid> portIds = [.. method.Nodes.SelectMany(node => node.Ports)
+                    .Select(port => port.Id)];
                 foreach (EdgeFileDto edgeDto in methodDto.Edges ?? [])
                 {
+                    if (!portIds.Contains(edgeDto.SourcePortId) ||
+                        !portIds.Contains(edgeDto.TargetPortId))
+                        throw new ProjectFileException(
+                            $"Method '{methodDto.Id}' contains an edge connected to a missing port.");
                     method.AddEdge(new GraphEdge
                     {
                         Id = edgeDto.Id,
@@ -409,11 +545,83 @@ public static class CodeVisorProjectStore
                         TargetPortId = edgeDto.TargetPortId
                     });
                 }
-                method.PruneBrokenEdges();
+                HashSet<Guid> variableIds = [.. method.Parameters.Select(parameter => parameter.Id)];
+                foreach (IDeclaredVariablePayload declaration in method.Nodes
+                             .Select(node => node.Payload)
+                             .OfType<IDeclaredVariablePayload>())
+                {
+                    if (declaration.VariableId is not { } variableId ||
+                        variableId == Guid.Empty ||
+                        !variableIds.Add(variableId))
+                        throw new ProjectFileException(
+                            $"Method '{methodDto.Id}' contains a missing or duplicated variable identity.");
+                }
+                VariableIdentityResolver.BindUnambiguousReferences(method);
                 type.AddMethod(method);
             }
             project.AddType(type);
         }
+        new ProjectTypeResolver(project.Types).BindKnownReferences();
         return project;
+    }
+
+    private static string GetSerializedAssemblyReference(string reference, string? projectFilePath)
+    {
+        string fullPath = Path.GetFullPath(reference);
+        if (string.IsNullOrWhiteSpace(projectFilePath))
+            return fullPath;
+
+        string projectDirectory = Path.GetDirectoryName(Path.GetFullPath(projectFilePath))
+            ?? throw new ProjectFileException("The project file path has no parent directory.");
+        return Path.GetRelativePath(projectDirectory, fullPath).Replace('\\', '/');
+    }
+
+    private static string[] LoadAssemblyReferences(
+        IEnumerable<string> references,
+        string referenceBasePath)
+    {
+        string referenceDirectory = Path.GetDirectoryName(Path.GetFullPath(referenceBasePath))
+            ?? throw new ProjectFileException("The project reference base path has no parent directory.");
+        string[] fullPaths = references.Select(reference =>
+        {
+            try
+            {
+                string path = Path.IsPathRooted(reference)
+                    ? reference
+                    : Path.Combine(
+                        referenceDirectory,
+                        reference.Replace('\\', Path.DirectorySeparatorChar)
+                            .Replace('/', Path.DirectorySeparatorChar));
+                return Path.GetFullPath(path);
+            }
+            catch (Exception exception) when (
+                exception is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                throw new ProjectFileException(
+                    $"Assembly reference path '{reference}' is invalid.",
+                    exception);
+            }
+        }).ToArray();
+
+        foreach (string path in fullPaths)
+        {
+            if (!File.Exists(path))
+                throw new ProjectFileException($"Referenced assembly '{path}' does not exist.");
+
+            try
+            {
+                ClrTypeResolver.LoadAssemblyReference(path);
+            }
+            catch (Exception exception) when (
+                exception is IOException or UnauthorizedAccessException or
+                    BadImageFormatException or ArgumentException or NotSupportedException)
+            {
+                throw new ProjectFileException(
+                    $"Could not load referenced assembly '{path}'.",
+                    exception);
+            }
+        }
+
+        return fullPaths;
     }
 }
