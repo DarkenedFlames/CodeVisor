@@ -32,10 +32,15 @@ remove items when their behavior and tests are complete.
   by identity.
 - [x] Resolve CLR type names through Roslyn symbols for runtime member discovery, and identify
   reflected CLR members by assembly-module and metadata-token identity instead of display text.
-- [ ] Complete first-class type references with generic type arguments and support in variables,
+- [x] Complete first-class type references with generic type arguments and support in variables,
   parameters, returns, constructed objects, and resolved method signatures.
-- [ ] Add struct, interface, interface implementation, and enum declarations.
-- [ ] Add nullable reference/value type distinctions.
+  - [x] Store nested CLR generic arguments as structured TypeRefs and preserve them through
+    declaration, graph-node, and project persistence paths.
+  - [x] Preserve generic arguments on closed CLR method return types and collection inference.
+  - [x] Drive variable declarations, list/array creation, and casts from Type Reference inputs
+    instead of type-specific creation menus.
+- [x] Add struct, interface, interface implementation, and enum declarations.
+- [x] Add nullable reference/value type distinctions.
 
 ### Language and collections
 
@@ -64,17 +69,14 @@ remove items when their behavior and tests are complete.
 
 - [ ] Reduce unnecessary parentheses and `this` qualifiers while preserving semantically
   required syntax.
-- [ ] Show each node's exact generated C# at its bottom edge in a monospace font and keep it
+- [x] Show each node's exact generated C# at its bottom edge in a monospace font and keep it
   synchronized with generation.
-- [ ] Replace heuristic preview coloring with Roslyn syntax classification.
 
 ## Architecture and model integrity
 
 - [ ] Define boundaries between structural declarations, execution graphs, symbol resolution,
   node definitions, syntax generation, and compilation; keep method bodies graph-native and use
   Roslyn for C# semantics.
-- [ ] Decide whether extension-provided node definitions and emitters are a real requirement;
-  retain the existing emitter registry unless extension needs justify further abstraction.
 - [ ] Review INodePayload/NodePayloadBase naming, port-definition ownership, and immutable
   node-definition design without moving graph mutation or UI responsibilities into definitions.
 - [ ] Review model setters and construction: prefer init/restricted mutation where appropriate,
@@ -83,10 +85,9 @@ remove items when their behavior and tests are complete.
   non-void return types.
 - [ ] Replace MemberDefinition.InitializerExpression's free-form string with a typed expression
   representation if the model requires it.
-- [ ] Review graph factories, queries, and mutations for overlapping responsibilities; return
-  meaningful connection failure reasons and separate mutation rules from diagnostics.
-- [ ] Decide whether PortKey.Category should be non-nullable; replace GraphNode.ReconcilePorts'
-  tuple identity with PortKey if their semantics match.
+- [ ] Review graph factories, queries, and mutations for overlapping responsibilities; separate
+  mutation rules from diagnostics.
+  - [x] Return typed connection failure reasons.
 - [ ] Preserve Roslyn SyntaxAnnotations from generated syntax back to nodes and ports; ensure
   diagnostics map to the right graph locations and retain graph reconstruction from source.
 - [ ] Audit JSON serialization for stable type identifiers, explicit port keys, UI independence,
@@ -96,21 +97,22 @@ remove items when their behavior and tests are complete.
 
 - [ ] Extract method editing and parameter management from ProjectViewModel into a focused
   MethodDefinitionViewModel; evaluate a similarly focused TypeDefinitionViewModel.
-- [ ] Replace whole-canvas rebuilds after routine mutations with targeted node/edge refreshes,
-  preserving selection and transient view-model state.
 - [ ] Consolidate canvas refresh and validation triggers; failed mutations should not refresh.
+  - [x] Centralize graph mutation refresh/validation in MethodCanvasViewModel and keep failed
+    connections from triggering rebuilds or validation.
 - [ ] Separate graph validation from UI application of diagnostics; replace magic codes with
   typed diagnostic categories, distinguish fatal from nonfatal issues, and preserve previews
   whenever generation remains possible.
-- [ ] Keep PendingConnection in the correct UI-owned layer.
-- [ ] Replace heuristic generated-preview syntax highlighting with Roslyn classification.
+  - [x] Categorize structural, identity, and compiler diagnostics while retaining their codes.
+  - [x] Represent code-generation blockers as typed diagnostic impact instead of checking codes.
+  - [x] Preserve generated preview when diagnostics are nonblocking.
 
 ## Guiding constraints
 
 - Prefer ordinary expressions, metadata, and method invocation when a graph node adds no useful
   spatial or execution-flow representation.
 - Do not duplicate C# type semantics that Roslyn already provides.
-- Avoid one node type per collection operation, unnecessary services/managers, and emitter
-  extensibility without demonstrated extension requirements.
+- Avoid one node type per collection operation and unnecessary services/managers. Keep the
+  existing emitter registry; add extension hooks only for a demonstrated extension requirement.
 - Preserve useful graph reconstruction; do not make every graph mutation responsible for
   validation or UI updates.

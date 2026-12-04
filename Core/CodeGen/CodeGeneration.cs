@@ -1,4 +1,7 @@
 using System.Text;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Text;
 
 namespace CodeVisor.Core.CodeGen;
@@ -59,9 +62,12 @@ public static class CodeEmitterRegistry
         RegisterStatement<WhileLoopPayload>((context, node, payload) => context.EmitWhileLoop(node));
         RegisterStatement<ForEachLoopPayload>((context, node, payload) => context.EmitForEachLoop(node, payload));
         RegisterStatement<DeclareVariablePayload>((context, node, payload) =>
+        {
+            string type = context.ResolveTypeInput(node, DeclareVariablePayload.TypeInput, payload.Type);
             context.AppendLine(context.Graph.HasIncomingEdge(node, DeclareVariablePayload.Value)
-                ? $"{payload.Type} {payload.VariableName} = {context.ResolveInputExpression(node, DeclareVariablePayload.Value)};"
-                : $"{payload.Type} {payload.VariableName};"));
+                ? $"{type} {payload.VariableName} = {context.ResolveInputExpression(node, DeclareVariablePayload.Value)};"
+                : $"{type} {payload.VariableName};");
+        });
         RegisterStatement<SetVariablePayload>((context, node, payload) =>
             context.AppendLine($"{payload.VariableName} = {context.ResolveInputExpression(node, SetVariablePayload.Value)};"));
         RegisterStatement<SetMemberPayload>((context, node, payload) =>
@@ -143,7 +149,7 @@ public static class CodeEmitterRegistry
         RegisterExpression<NullCoalescingPayload>((context, node, payload) =>
             $"({context.ResolveInputExpression(node, NullCoalescingPayload.Value)} ?? {context.ResolveInputExpression(node, NullCoalescingPayload.Fallback)})");
         RegisterExpression<CastPayload>((context, node, payload) =>
-            $"({payload.TargetType}){context.ResolveInputExpression(node, CastPayload.Value)}");
+            $"({context.ResolveTypeInput(node, CastPayload.TypeInput, payload.TargetType)}){context.ResolveInputExpression(node, CastPayload.Value)}");
         RegisterExpression<TypeReferencePayload>((context, node, payload) => $"typeof({payload.Type})");
         RegisterExpression<IsPayload>((context, node, payload) =>
             $"({context.ResolveInputExpression(node, IsPayload.Value)} is {context.ResolveTypeInput(node, IsPayload.Type)})");
@@ -151,9 +157,10 @@ public static class CodeEmitterRegistry
             $"({context.ResolveInputExpression(node, AsPayload.Value)} as {context.ResolveTypeInput(node, AsPayload.Type)})");
         RegisterExpression<ArrayLiteralPayload>((context, node, payload) =>
         {
+            string elementType = context.ResolveTypeInput(node, ArrayLiteralPayload.TypeInput, payload.ElementType);
             IEnumerable<string> items = Enumerable.Range(0, payload.ItemCount)
                 .Select(i => context.ResolveInputExpression(node, ArrayLiteralPayload.Item(i), "default!"));
-            return $"new {payload.ElementType}[] {{ {string.Join(", ", items)} }}";
+            return $"new {elementType}[] {{ {string.Join(", ", items)} }}";
         });
         RegisterExpression<ArrayAccessPayload>((context, node, payload) =>
             $"{context.ResolveInputExpression(node, ArrayAccessPayload.Array)}[{context.ResolveInputExpression(node, ArrayAccessPayload.Index)}]");
@@ -316,6 +323,11 @@ public sealed class EmitContext
             ? typeReference.Type.ToString()
             : "object";
 
+    public string ResolveTypeInput(GraphNode node, PortKey key, TypeRef fallback)
+        => Graph.FindSourceNode(node, key)?.Payload is TypeReferencePayload typeReference
+            ? typeReference.Type.ToString()
+            : fallback.ToString();
+
     // ==========================================
     // Compound Statements
     // ==========================================
@@ -408,9 +420,10 @@ public sealed class EmitContext
 
     public string EmitListLiteral(GraphNode node, ListLiteralPayload payload)
     {
+        string elementType = ResolveTypeInput(node, ListLiteralPayload.TypeInput, payload.ElementType);
         IEnumerable<string> items = Enumerable.Range(0, payload.ItemCount)
             .Select(i => ResolveInputExpression(node, ListLiteralPayload.Item(i), "default!"));
-        return $"new List<{payload.ElementType}> {{ {string.Join(", ", items)} }}";
+        return $"new List<{elementType}> {{ {string.Join(", ", items)} }}";
     }
 
     public string EmitInvokeMethod(GraphNode node, InvokeMethodPayload payload)
@@ -448,6 +461,7 @@ public static class GenerationExtensions
         StringBuilder sb = new();
         List<(TextSpan Span, Guid NodeId)> spans = [];
 
+        sb.AppendLine("#nullable enable");
         foreach (string ns in usings ?? ["System", "System.Collections.Generic", "System.Linq"])
             sb.AppendLine($"using {ns};");
 
@@ -455,9 +469,25 @@ public static class GenerationExtensions
         sb.AppendLine($"namespace {typeDef.Namespace};");
         sb.AppendLine();
 
-        string baseClause = typeDef.BaseType is { } baseType ? $" : {baseType}" : "";
-        sb.AppendLine($"public class {typeDef.Name}{baseClause}");
+        string declarationKeyword = typeDef.DeclarationKind.ToString().ToLowerInvariant();
+        IEnumerable<string> baseTypes = typeDef.BaseType is { } baseType
+            ? [baseType.ToString()]
+            : [];
+        baseTypes = baseTypes.Concat(
+            typeDef.Interfaces.Select(@interface => @interface.ToString()));
+        string baseClause = baseTypes.Any()
+            ? $" : {string.Join(", ", baseTypes)}"
+            : "";
+        sb.AppendLine($"public {declarationKeyword} {typeDef.Name}{baseClause}");
         sb.AppendLine("{");
+
+        if (typeDef.DeclarationKind == TypeDeclarationKind.Enum)
+        {
+            for (int i = 0; i < typeDef.EnumValues.Count; i++)
+                sb.AppendLine($"    {typeDef.EnumValues[i].Name}{(i < typeDef.EnumValues.Count - 1 ? "," : string.Empty)}");
+            sb.AppendLine("}");
+            return new GeneratedCodeResult(sb.ToString(), spans);
+        }
 
         foreach (MemberDefinition member in typeDef.Members)
         {
@@ -487,6 +517,40 @@ public static class GenerationExtensions
         sb.AppendLine("}");
 
         return new GeneratedCodeResult(sb.ToString(), spans);
+    }
+
+    public static GeneratedCodeResult Generate(this ScriptProject project, IEnumerable<string>? usings = null)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        string[] namespaces = usings?.ToArray() ?? ["System", "System.Collections.Generic", "System.Linq"];
+        SyntaxList<UsingDirectiveSyntax> usingDirectives =
+            SyntaxFactory.List(namespaces.Select(namespaceName =>
+                SyntaxFactory.UsingDirective(SyntaxFactory.ParseName(namespaceName))));
+        SyntaxList<MemberDeclarationSyntax> namespaceDeclarations =
+            SyntaxFactory.List(project.Types
+                .GroupBy(type => type.Namespace, StringComparer.Ordinal)
+                .Select(group =>
+                {
+                    SyntaxList<MemberDeclarationSyntax> declarations =
+                        SyntaxFactory.List(group.Select(type =>
+                        {
+                            CompilationUnitSyntax typeRoot = CSharpSyntaxTree
+                                .ParseText(type.Generate(namespaces).SourceCode)
+                                .GetCompilationUnitRoot();
+                            FileScopedNamespaceDeclarationSyntax fileNamespace = typeRoot.Members
+                                .OfType<FileScopedNamespaceDeclarationSyntax>()
+                                .Single();
+                            return fileNamespace.Members.Single();
+                        }));
+                    return (MemberDeclarationSyntax)SyntaxFactory.NamespaceDeclaration(
+                            SyntaxFactory.ParseName(group.Key))
+                        .WithMembers(declarations);
+                }));
+        CompilationUnitSyntax root = SyntaxFactory.CompilationUnit()
+            .WithUsings(usingDirectives)
+            .WithMembers(namespaceDeclarations)
+            .WithLeadingTrivia(SyntaxFactory.ParseLeadingTrivia("#nullable enable\n"));
+        return new GeneratedCodeResult(root.NormalizeWhitespace().ToFullString(), []);
     }
 
     private static void EmitMethod(

@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Text.Json.Serialization;
 
 namespace CodeVisor.Core.Model;
@@ -8,8 +9,20 @@ namespace CodeVisor.Core.Model;
 
 public enum AccessModifier { Public, Private, Protected, Internal }
 public enum MemberKind { Field, AutoProperty }
+public enum TypeDeclarationKind { Class, Struct, Interface, Enum }
 public enum PortDirection { Input, Output }
 public enum PortCategory { Execution, Data }
+public enum ConnectionFailureReason
+{
+    None,
+    SamePort,
+    MissingPort,
+    DirectionMismatch,
+    CategoryMismatch,
+    SameNode,
+    DuplicateConnection,
+    WouldCreateCycle
+}
 
 public enum BinaryOperatorKind
 {
@@ -26,18 +39,59 @@ public enum UnaryOperatorKind
     PreIncrement, PreDecrement, PostIncrement, PostDecrement
 }
 
+public enum TypeNullability
+{
+    Unspecified,
+    NonNullable,
+    NullableReference,
+    NullableValue
+}
+
 public readonly record struct TypeRef(
     string Name,
     Guid? ProjectTypeId = null,
     string? ClrTypeIdentity = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ImmutableArray<TypeRef> GenericArguments { get; init; } = [];
+    public TypeNullability Nullability { get; init; }
+
     public static readonly TypeRef Void = new("void");
     public static readonly TypeRef Int = new("int");
     public static readonly TypeRef Float = new("float");
     public static readonly TypeRef Bool = new("bool");
     public static readonly TypeRef String = new("string");
 
-    public override string ToString() => Name;
+    public static TypeRef Constructed(string name, params TypeRef[] genericArguments)
+        => new(name) { GenericArguments = [.. genericArguments] };
+
+    public bool Equals(TypeRef other)
+        => Name == other.Name &&
+           ProjectTypeId == other.ProjectTypeId &&
+           ClrTypeIdentity == other.ClrTypeIdentity &&
+           Nullability == other.Nullability &&
+           GetGenericArguments().SequenceEqual(other.GetGenericArguments());
+
+    public override int GetHashCode()
+    {
+        HashCode hash = new();
+        hash.Add(Name, StringComparer.Ordinal);
+        hash.Add(ProjectTypeId);
+        hash.Add(ClrTypeIdentity, StringComparer.Ordinal);
+        hash.Add(Nullability);
+        foreach (TypeRef argument in GetGenericArguments())
+            hash.Add(argument);
+        return hash.ToHashCode();
+    }
+
+    public override string ToString()
+        => Nullability is TypeNullability.NullableReference or TypeNullability.NullableValue &&
+           !Name.EndsWith('?')
+            ? $"{Name}?"
+            : Name;
+
+    private ImmutableArray<TypeRef> GetGenericArguments()
+        => GenericArguments.IsDefault ? [] : GenericArguments;
 }
 
 public enum NodeSettingKind
@@ -52,7 +106,7 @@ public enum NodeSettingKind
 public readonly record struct PortKey(
     string Name,
     PortDirection Direction,
-    PortCategory? Category = null)
+    PortCategory Category)
 {
     public static PortKey DataIn(string name) => new(name, PortDirection.Input, PortCategory.Data);
     public static PortKey DataOut(string name) => new(name, PortDirection.Output, PortCategory.Data);
@@ -129,14 +183,48 @@ public class TypeDefinition
 {
     private readonly List<MemberDefinition> _members = [];
     private readonly List<MethodGraph> _methods = [];
+    private readonly List<TypeRef> _interfaces = [];
+    private readonly List<EnumValueDefinition> _enumValues = [];
+    private TypeDeclarationKind _declarationKind;
+    private TypeRef? _baseType;
+
     public Guid Id { get; set; } = Guid.NewGuid();
     public string Namespace { get; set; } = "Generated";
     public string Name { get; set; } = "NewClass";
-    public TypeRef? BaseType { get; set; }
+    public TypeDeclarationKind DeclarationKind
+    {
+        get => _declarationKind;
+        set
+        {
+            ValidateDeclarationKind(value);
+            _declarationKind = value;
+        }
+    }
+
+    public TypeRef? BaseType
+    {
+        get => _baseType;
+        set
+        {
+            if (value is not null && DeclarationKind != TypeDeclarationKind.Class)
+                throw new InvalidOperationException(
+                    $"{DeclarationKind} declarations cannot have a base class.");
+            _baseType = value;
+        }
+    }
+
     public IReadOnlyList<MemberDefinition> Members => _members;
     public IReadOnlyList<MethodGraph> Methods => _methods;
+    public IReadOnlyList<TypeRef> Interfaces => _interfaces;
+    public IReadOnlyList<EnumValueDefinition> EnumValues => _enumValues;
+
     public MemberDefinition AddMember(MemberKind kind, string name)
     {
+        if (DeclarationKind == TypeDeclarationKind.Enum ||
+            DeclarationKind == TypeDeclarationKind.Interface && kind == MemberKind.Field)
+            throw new InvalidOperationException(
+                $"{DeclarationKind} declarations cannot contain {kind} members.");
+
         MemberDefinition member = new() { Name = name, Kind = kind };
         _members.Add(member);
         return member;
@@ -144,10 +232,75 @@ public class TypeDefinition
     public bool RemoveMember(MemberDefinition member) => _members.Remove(member);
     public bool MoveMember(MemberDefinition member, int targetIndex)
         => ModelCollectionOrdering.Move(_members, member, targetIndex);
-    public MethodGraph AddMethod(MethodGraph method) { _methods.Add(method); return method; }
+    public MethodGraph AddMethod(MethodGraph method)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        if (DeclarationKind == TypeDeclarationKind.Enum ||
+            DeclarationKind == TypeDeclarationKind.Interface && method.IsConstructor)
+            throw new InvalidOperationException(
+                $"{DeclarationKind} declarations cannot contain this method.");
+
+        _methods.Add(method);
+        return method;
+    }
+
     public bool RemoveMethod(MethodGraph method) => _methods.Remove(method);
     public bool MoveMethod(MethodGraph method, int targetIndex)
         => ModelCollectionOrdering.Move(_methods, method, targetIndex);
+
+    public void ReplaceInterfaces(IEnumerable<TypeRef> interfaces)
+    {
+        ArgumentNullException.ThrowIfNull(interfaces);
+        TypeRef[] updatedInterfaces = [.. interfaces];
+        if (DeclarationKind == TypeDeclarationKind.Enum && updatedInterfaces.Length > 0)
+            throw new InvalidOperationException("Enum declarations cannot implement interfaces.");
+        _interfaces.Clear();
+        _interfaces.AddRange(updatedInterfaces);
+    }
+
+    public EnumValueDefinition AddEnumValue(string name)
+    {
+        if (DeclarationKind != TypeDeclarationKind.Enum)
+            throw new InvalidOperationException("Only enum declarations can contain enum values.");
+
+        EnumValueDefinition value = new() { Name = name };
+        _enumValues.Add(value);
+        return value;
+    }
+
+    public bool RemoveEnumValue(EnumValueDefinition value) => _enumValues.Remove(value);
+
+    private void ValidateDeclarationKind(TypeDeclarationKind declarationKind)
+    {
+        if (!Enum.IsDefined(declarationKind))
+            throw new ArgumentOutOfRangeException(nameof(declarationKind));
+        if (declarationKind == _declarationKind)
+            return;
+
+        if (declarationKind == TypeDeclarationKind.Enum &&
+            (_baseType is not null || _interfaces.Count > 0 ||
+             _members.Count > 0 || _methods.Count > 0))
+            throw new InvalidOperationException(
+                "Remove class members, methods, base types, and interfaces before changing to an enum.");
+        if (declarationKind != TypeDeclarationKind.Enum && _enumValues.Count > 0)
+            throw new InvalidOperationException(
+                "Remove enum values before changing to a non-enum declaration.");
+        if (declarationKind is TypeDeclarationKind.Struct or TypeDeclarationKind.Interface &&
+            _baseType is not null)
+            throw new InvalidOperationException(
+                $"{declarationKind} declarations cannot have a base class.");
+        if (declarationKind == TypeDeclarationKind.Interface &&
+            (_members.Any(member => member.Kind == MemberKind.Field) ||
+             _methods.Any(method => method.IsConstructor)))
+            throw new InvalidOperationException(
+                "Remove fields and constructors before changing to an interface.");
+    }
+}
+
+public class EnumValueDefinition
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string Name { get; set; } = "Value";
 }
 
 public class MemberDefinition
@@ -242,13 +395,13 @@ public partial class NodePort
     public bool Matches(PortKey key) =>
         Name == key.Name &&
         Direction == key.Direction &&
-        (key.Category is null || Category == key.Category);
+        Category == key.Category;
 
     public static NodePort FromKey(PortKey key, bool isRequired = false) => new()
     {
         Name = key.Name,
         Direction = key.Direction,
-        Category = key.Category ?? throw new ArgumentException("PortCategory must be specified when creating a NodePort.", nameof(key)),
+        Category = key.Category,
         IsRequired = isRequired
     };
 }
@@ -332,17 +485,13 @@ public partial class GraphNode
 
     public void ReconcilePorts()
     {
-        Dictionary<(string Name, PortDirection Direction, PortCategory Category), NodePort> existing =
-            Ports.ToDictionary(port => (port.Name, port.Direction, port.Category));
+        Dictionary<PortKey, NodePort> existing = Ports.ToDictionary(
+            port => new PortKey(port.Name, port.Direction, port.Category));
 
         List<NodePort> reconciled = [];
         foreach (PortDefinition definition in Payload.Ports)
         {
-            if (definition.Key.Category is not PortCategory category)
-                throw new InvalidOperationException("Every port definition must specify a category.");
-
-            var identity = (definition.Key.Name, definition.Key.Direction, category);
-            if (existing.Remove(identity, out NodePort? port))
+            if (existing.Remove(definition.Key, out NodePort? port))
             {
                 port.IsRequired = definition.IsRequired;
                 reconciled.Add(port);
@@ -579,11 +728,12 @@ public sealed record DeclareVariablePayload(
 {
     public static readonly PortKey ExecIn = PortKey.ExecIn();
     public static readonly PortKey ExecOut = PortKey.ExecOut();
+    public static readonly PortKey TypeInput = PortKey.DataIn("Type");
     public static readonly PortKey Value = PortKey.DataIn("Value");
 
     public override PortKey? ContinuationExecOut => ExecOut;
     public override IReadOnlyList<PortDefinition> PortDefinitions =>
-        [new(ExecIn), new(Value), new(ExecOut)];
+        [new(ExecIn), new(TypeInput), new(Value), new(ExecOut)];
     public override string Title => $"Declare {Type} {VariableName}";
     public override string SettingLabel => "Variable name";
     public override NodeSettingKind SettingKind => NodeSettingKind.Identifier;
@@ -689,7 +839,7 @@ public sealed record ConstructObjectPayload(TypeRef TargetType, int ArgumentCoun
     public override string Title => $"new() {TargetType}";
     public override string SettingLabel => "Target type";
     public override NodeSettingKind SettingKind => NodeSettingKind.TypeName;
-    public override string SettingValue => TargetType.Name;
+    public override string SettingValue => TargetType.ToString();
     public override IEnumerable<TypeRef> ReferencedTypes => [TargetType];
     public override INodePayload WithSettingValue(string value) => this with { TargetType = new TypeRef(value) };
     public override INodePayload ReplaceTypeReference(TypeRef oldType, TypeRef newType)
@@ -699,6 +849,7 @@ public sealed record ConstructObjectPayload(TypeRef TargetType, int ArgumentCoun
 public sealed record ListLiteralPayload(TypeRef ElementType, int ItemCount = 0) : NodePayloadBase,
     IPrimaryDataOutputPayload, ICollectionPayload, IReferencedTypePayload
 {
+    public static readonly PortKey TypeInput = PortKey.DataIn("Type");
     public static readonly PortKey Value = PortKey.DataOut("Value");
     public static PortKey Item(int index) => PortKey.DataIn($"Item{index}");
 
@@ -711,7 +862,7 @@ public sealed record ListLiteralPayload(TypeRef ElementType, int ItemCount = 0) 
     {
         get
         {
-            List<PortDefinition> definitions = [new(Value)];
+            List<PortDefinition> definitions = [new(TypeInput), new(Value)];
             for (int i = 0; i < ItemCount; i++)
                 definitions.Add(new(Item(i), true));
             return definitions;
@@ -883,11 +1034,12 @@ public sealed record NullCoalescingPayload : NodePayloadBase, IPrimaryDataOutput
 public sealed record CastPayload(TypeRef TargetType) : NodePayloadBase,
     IPrimaryDataOutputPayload, IReferencedTypePayload
 {
+    public static readonly PortKey TypeInput = PortKey.DataIn("Type");
     public static readonly PortKey Value = PortKey.DataIn("Value");
     public static readonly PortKey Result = PortKey.DataOut("Result");
     public override PortKey? PrimaryDataOut => Result;
     public override IReadOnlyList<PortDefinition> PortDefinitions =>
-        [new(Value, true), new(Result)];
+        [new(TypeInput), new(Value, true), new(Result)];
     public override string Title => $"Cast({TargetType})";
     public override IEnumerable<TypeRef> ReferencedTypes => [TargetType];
 }
@@ -901,7 +1053,7 @@ public sealed record TypeReferencePayload(TypeRef Type) : NodePayloadBase,
     public override string Title => $"Type: {Type}";
     public override string SettingLabel => "Type";
     public override NodeSettingKind SettingKind => NodeSettingKind.TypeName;
-    public override string SettingValue => Type.Name;
+    public override string SettingValue => Type.ToString();
     public override IEnumerable<TypeRef> ReferencedTypes => [Type];
     public override INodePayload WithSettingValue(string value) => this with { Type = new TypeRef(value) };
     public override INodePayload ReplaceTypeReference(TypeRef oldType, TypeRef newType)
@@ -933,6 +1085,7 @@ public sealed record AsPayload : NodePayloadBase, IPrimaryDataOutputPayload
 public sealed record ArrayLiteralPayload(TypeRef ElementType, int ItemCount = 0) : NodePayloadBase,
     IPrimaryDataOutputPayload, ICollectionPayload, IReferencedTypePayload
 {
+    public static readonly PortKey TypeInput = PortKey.DataIn("Type");
     public static readonly PortKey Value = PortKey.DataOut("Value");
     public static PortKey Item(int index) => PortKey.DataIn($"Item{index}");
     public override PortKey? PrimaryDataOut => Value;
@@ -942,7 +1095,7 @@ public sealed record ArrayLiteralPayload(TypeRef ElementType, int ItemCount = 0)
     {
         get
         {
-            List<PortDefinition> definitions = [new(Value)];
+            List<PortDefinition> definitions = [new(TypeInput), new(Value)];
             for (int i = 0; i < ItemCount; i++)
                 definitions.Add(new(Item(i), true));
             return definitions;

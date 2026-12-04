@@ -181,6 +181,9 @@ public partial class NodeViewModel : ObservableObject
     public partial string? DiagnosticMessage { get; set; }
 
     [ObservableProperty]
+    public partial string GeneratedCode { get; set; } = string.Empty;
+
+    [ObservableProperty]
     public partial bool HasError { get; set; }
 
     [ObservableProperty]
@@ -200,9 +203,21 @@ public partial class NodeViewModel : ObservableObject
     public ObservableCollection<NodeSymbolOption> SymbolOptions { get; } = [];
     public ObservableCollection<string> TypeOptions { get; } = [];
 
-    public string Title => Model.Payload.Title;
+    public string Title => Model.Payload switch
+    {
+        DeclareVariablePayload declaration =>
+            $"Declare {_inferOutputType(Model) ?? declaration.Type} {declaration.VariableName}",
+        ListLiteralPayload list when _inferOutputType(Model) is { } listType =>
+            $"{listType} ({list.ItemCount})",
+        ArrayLiteralPayload array =>
+            _inferOutputType(Model)?.ToString() ?? array.Title,
+        CastPayload cast =>
+            $"Cast({_inferOutputType(Model) ?? cast.TargetType})",
+        _ => Model.Payload.Title
+    };
     public IBrush HeaderBrush => NodeVisualPalette.GetHeaderBrush(Model.Payload);
     public bool CanDelete => Model.Payload.CanDelete;
+    public bool HasGeneratedCode => !string.IsNullOrEmpty(GeneratedCode);
     public bool IsLiteral => Model.Payload is ILiteralValuePayload;
     public bool HasSettingEditor =>
         Model.Payload is IEditableSettingPayload &&
@@ -271,6 +286,9 @@ public partial class NodeViewModel : ObservableObject
             _symbolSelectionChanged(this, value);
     }
 
+    partial void OnGeneratedCodeChanged(string value)
+        => OnPropertyChanged(nameof(HasGeneratedCode));
+
     public void SetSymbolOptions(IEnumerable<NodeSymbolOption> options)
     {
         _isInitializing = true;
@@ -330,8 +348,8 @@ public partial class NodeViewModel : ObservableObject
         foreach (string option in options)
             TypeOptions.Add(option);
         if (Model.Payload is TypeReferencePayload typeReference &&
-            !TypeOptions.Contains(typeReference.Type.Name))
-            TypeOptions.Add(typeReference.Type.Name);
+            !TypeOptions.Contains(typeReference.Type.ToString()))
+            TypeOptions.Add(typeReference.Type.ToString());
     }
 
     [RelayCommand]
@@ -397,6 +415,9 @@ public partial class NodeViewModel : ObservableObject
         RefreshPortVisuals();
     }
 
+    internal void NotifyTitleChanged()
+        => OnPropertyChanged(nameof(Title));
+
     internal TypeRef? ResolveOutputType() => _inferOutputType(Model);
 
     internal void RefreshPortVisuals()
@@ -424,7 +445,11 @@ public record EdgeViewModel(Guid EdgeId, PortViewModel Source, PortViewModel Tar
     public string DisplayName => $"{Source.DisplayName} -> {Target.DisplayName}";
 }
 
-public record GeneratedPreviewLine(string Text, string Color);
+public record GeneratedPreviewLine(
+    string Text,
+    IReadOnlyList<GeneratedPreviewSegment> Segments);
+
+public record GeneratedPreviewSegment(string Text, string Color);
 
 public sealed record NodeSymbolOption(
     string Name,

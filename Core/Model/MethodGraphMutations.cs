@@ -50,9 +50,21 @@ public partial class MethodGraph
         Guid portAId,
         Guid portBId,
         [NotNullWhen(true)] out GraphEdge? edge)
+        => TryConnect(portAId, portBId, out edge, out _);
+
+    public bool TryConnect(
+        Guid portAId,
+        Guid portBId,
+        [NotNullWhen(true)] out GraphEdge? edge,
+        out ConnectionFailureReason failureReason)
     {
         edge = null;
-        if (!TryNormalizeConnection(portAId, portBId, out NodePort? source, out NodePort? target))
+        if (!TryNormalizeConnection(
+                portAId,
+                portBId,
+                out NodePort? source,
+                out NodePort? target,
+                out failureReason))
             return false;
 
         if (target.Category == PortCategory.Data)
@@ -66,6 +78,7 @@ public partial class MethodGraph
             TargetPortId = target.Id
         };
         AddEdge(edge);
+        failureReason = ConnectionFailureReason.None;
         return true;
     }
 
@@ -73,19 +86,34 @@ public partial class MethodGraph
         Guid portAId,
         Guid portBId,
         [NotNullWhen(true)] out NodePort? sourcePort,
-        [NotNullWhen(true)] out NodePort? targetPort)
+        [NotNullWhen(true)] out NodePort? targetPort,
+        out ConnectionFailureReason failureReason)
     {
         sourcePort = null;
         targetPort = null;
         if (portAId == portBId)
+        {
+            failureReason = ConnectionFailureReason.SamePort;
             return false;
+        }
 
         NodePort? portA = Nodes.SelectMany(node => node.Ports).FirstOrDefault(port => port.Id == portAId);
         NodePort? portB = Nodes.SelectMany(node => node.Ports).FirstOrDefault(port => port.Id == portBId);
-        if (portA is null || portB is null ||
-            portA.Direction == portB.Direction ||
-            portA.Category != portB.Category)
+        if (portA is null || portB is null)
+        {
+            failureReason = ConnectionFailureReason.MissingPort;
             return false;
+        }
+        if (portA.Direction == portB.Direction)
+        {
+            failureReason = ConnectionFailureReason.DirectionMismatch;
+            return false;
+        }
+        if (portA.Category != portB.Category)
+        {
+            failureReason = ConnectionFailureReason.CategoryMismatch;
+            return false;
+        }
 
         (sourcePort, targetPort) = portA.Direction == PortDirection.Output
             ? (portA, portB)
@@ -95,11 +123,25 @@ public partial class MethodGraph
 
         GraphNode sourceNode = GetOwningNode(sourcePort.Id);
         GraphNode targetNode = GetOwningNode(targetPort.Id);
-        if (sourceNode.Id == targetNode.Id ||
-            Edges.Any(edge => edge.SourcePortId == sourceNodePortId && edge.TargetPortId == targetNodePortId))
+        if (sourceNode.Id == targetNode.Id)
+        {
+            failureReason = ConnectionFailureReason.SameNode;
             return false;
+        }
+        if (Edges.Any(edge => edge.SourcePortId == sourceNodePortId && edge.TargetPortId == targetNodePortId))
+        {
+            failureReason = ConnectionFailureReason.DuplicateConnection;
+            return false;
+        }
 
-        return !WouldCreateCycle(sourceNode.Id, targetNode.Id, sourcePort, targetPort);
+        if (WouldCreateCycle(sourceNode.Id, targetNode.Id, sourcePort, targetPort))
+        {
+            failureReason = ConnectionFailureReason.WouldCreateCycle;
+            return false;
+        }
+
+        failureReason = ConnectionFailureReason.None;
+        return true;
     }
 
     private bool WouldCreateCycle(

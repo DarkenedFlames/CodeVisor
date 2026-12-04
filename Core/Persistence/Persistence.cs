@@ -12,7 +12,7 @@ public sealed class ProjectFileException(string message, Exception? inner = null
 
 public sealed class CodeVisorProjectFile
 {
-    public int SchemaVersion { get; set; } = 6;
+    public int SchemaVersion { get; set; } = 7;
     public Guid ProjectId { get; set; }
     public string Name { get; set; } = "NewProject";
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -30,9 +30,18 @@ public sealed class ProjectTypeFileDto
     public Guid Id { get; set; }
     public string Namespace { get; set; } = "Generated";
     public string Name { get; set; } = "NewClass";
+    public TypeDeclarationKind DeclarationKind { get; set; } = TypeDeclarationKind.Class;
     public TypeRef? BaseType { get; set; }
+    public List<TypeRef> Interfaces { get; set; } = [];
+    public List<EnumValueFileDto> EnumValues { get; set; } = [];
     public List<MemberFileDto> Members { get; set; } = [];
     public List<MethodFileDto> Methods { get; set; } = [];
+}
+
+public sealed class EnumValueFileDto
+{
+    public Guid Id { get; set; }
+    public string Name { get; set; } = "Value";
 }
 
 public sealed class MemberFileDto
@@ -172,7 +181,7 @@ public static class CodeVisorProjectStore
                 if (!versionElement.TryGetInt32(out schemaVersion))
                     throw new ProjectFileException("The project file schema version is invalid.");
             }
-            if (schemaVersion is not (0 or 1 or 2 or 3 or 4 or 5 or 6))
+            if (schemaVersion is not (0 or 1 or 2 or 3 or 4 or 5 or 6 or 7))
                 throw new ProjectFileException($"Unsupported project schema version {schemaVersion}.");
 
             CodeVisorProjectFile dto = JsonSerializer.Deserialize<CodeVisorProjectFile>(
@@ -221,7 +230,14 @@ public static class CodeVisorProjectStore
             Id = type.Id,
             Namespace = type.Namespace,
             Name = type.Name,
+            DeclarationKind = type.DeclarationKind,
             BaseType = type.BaseType,
+            Interfaces = [.. type.Interfaces],
+            EnumValues = [.. type.EnumValues.Select(value => new EnumValueFileDto
+            {
+                Id = value.Id,
+                Name = value.Name
+            })],
             Members = [.. type.Members.Select(member => new MemberFileDto
             {
                 Id = member.Id,
@@ -289,8 +305,18 @@ public static class CodeVisorProjectStore
             if (type is null)
                 throw new ProjectFileException("The project contains a missing type.");
             ValidateIdentifier(type.Id, "type", identifiers);
+            if (!Enum.IsDefined(type.DeclarationKind))
+                throw new ProjectFileException($"Type '{type.Id}' has an invalid declaration kind.");
             type.Members ??= [];
             type.Methods ??= [];
+            type.Interfaces ??= [];
+            type.EnumValues ??= [];
+            foreach (EnumValueFileDto enumValue in type.EnumValues)
+            {
+                if (enumValue is null)
+                    throw new ProjectFileException("A type contains a missing enum value.");
+                ValidateIdentifier(enumValue.Id, "enum value", identifiers);
+            }
             foreach (MemberFileDto member in type.Members)
             {
                 if (member is null)
@@ -469,8 +495,15 @@ public static class CodeVisorProjectStore
                 Id = typeDto.Id,
                 Namespace = typeDto.Namespace,
                 Name = typeDto.Name,
+                DeclarationKind = typeDto.DeclarationKind,
                 BaseType = typeDto.BaseType
             };
+            type.ReplaceInterfaces(typeDto.Interfaces ?? []);
+            foreach (EnumValueFileDto enumValueDto in typeDto.EnumValues ?? [])
+            {
+                EnumValueDefinition enumValue = type.AddEnumValue(enumValueDto.Name);
+                enumValue.Id = enumValueDto.Id;
+            }
             foreach (MemberFileDto memberDto in typeDto.Members ?? [])
             {
                 type.AddMember(memberDto.Kind, memberDto.Name);

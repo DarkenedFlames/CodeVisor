@@ -1,8 +1,10 @@
+using System.Reflection;
 using System.Text;
 using System.Text.Json.Nodes;
 using CodeVisor.Core.Model;
 using CodeVisor.Core.Validation;
 using CodeVisor.Core.CodeGen;
+using CodeVisor.Core.Build;
 using CodeVisor.Core.Persistence;
 using CodeVisor.Core.Projects;
 using CodeVisor.Core.Projection;
@@ -13,6 +15,51 @@ namespace CodeVisor.Tests;
 
 public class GraphBaselineTests
 {
+    [Fact]
+    public void GeneratedPreviewUsesRoslynTokenClassification()
+    {
+        TypeDefinition owner = new() { Name = "Preview" };
+        MethodGraph graph = MethodGraph.Create("GetText", TypeRef.String);
+        GraphNode returnNode = GraphNode.Return(true);
+        GraphNode literal = GraphNode.Literal(TypeRef.String, "\"hello\"");
+        graph.AddNode(returnNode);
+        graph.AddNode(literal);
+        Assert.True(graph.TryConnect(
+            graph.Entry.GetPort(EntryPayload.ExecOut).Id,
+            returnNode.GetPort(ReturnPayload.ExecIn).Id,
+            out _));
+        Assert.True(graph.TryConnect(
+            literal.GetPort(LiteralPayload.Value).Id,
+            returnNode.GetPort(ReturnPayload.Value).Id,
+            out _));
+        owner.AddMethod(graph);
+
+        MethodCanvasViewModel canvas = new(owner, graph, [owner]);
+        GeneratedPreviewSegment[] segments = canvas.PreviewLines
+            .SelectMany(line => line.Segments)
+            .ToArray();
+
+        Assert.All(
+            canvas.PreviewLines,
+            line => Assert.Equal(line.Text, string.Concat(line.Segments.Select(segment => segment.Text))));
+        Assert.Contains(segments, segment => segment.Text == "class" && segment.Color == "#569CD6");
+        Assert.Contains(
+            segments,
+            segment => segment.Text.Contains("Preview", StringComparison.Ordinal) &&
+                       segment.Color == "#D4D4D4");
+        Assert.Contains(segments, segment => segment.Text == "\"hello\"" && segment.Color == "#CE9178");
+
+        NodeViewModel returnVm = Assert.Single(canvas.Nodes, node => node.Model.Id == returnNode.Id);
+        NodeViewModel literalVm = Assert.Single(canvas.Nodes, node => node.Model.Id == literal.Id);
+        Assert.Equal("return \"hello\";", returnVm.GeneratedCode);
+        Assert.Equal("\"hello\"", literalVm.GeneratedCode);
+
+        Assert.True(graph.TrySetLiteralValue(literal.Id, "updated", out _, out _));
+        canvas.RunValidationPipeline();
+
+        Assert.Equal("\"updated\"", literalVm.GeneratedCode);
+    }
+
     [Fact]
     public void VariableRenameEditorCanCancelWithoutChangingTheSetting()
     {
@@ -87,6 +134,333 @@ public class GraphBaselineTests
             if (Directory.Exists(tempDirectory))
                 Directory.Delete(tempDirectory, recursive: true);
         }
+    }
+
+    [Fact]
+    public void GenericTypeArgumentsPersistInDeclarationsAndNodePayloads()
+    {
+        TypeRef dictionaryType = ClrTypeResolver.BindIdentity(new TypeRef(
+            "System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<int>>"));
+        Assert.Collection(
+            dictionaryType.GenericArguments,
+            argument => Assert.Equal("string", argument.Name),
+            argument => Assert.Single(argument.GenericArguments));
+
+        ScriptProject project = new();
+        TypeDefinition owner = new() { Name = "GenericTypes" };
+        MemberDefinition member = owner.AddMember(MemberKind.Field, "Items");
+        member.Type = dictionaryType;
+        MemberDefinition nullableMember = owner.AddMember(MemberKind.Field, "OptionalName");
+        nullableMember.Type = ClrTypeResolver.BindIdentity(new TypeRef("string?"));
+        MethodGraph method = MethodGraph.Create("GetItems", dictionaryType);
+        method.AddParameter(new ParameterDefinition
+        {
+            Type = dictionaryType,
+            Name = "items"
+        });
+        GraphNode variable = GraphNode.DeclareVariable(dictionaryType, "copy");
+        GraphNode construction = GraphNode.ConstructObject(dictionaryType);
+        GraphNode typeReference = GraphNode.TypeReference(dictionaryType);
+        method.AddNode(variable);
+        method.AddNode(construction);
+        method.AddNode(typeReference);
+        owner.AddMethod(method);
+        project.AddType(owner);
+
+        string tempPath = Path.Combine(
+            Path.GetTempPath(),
+            $"CodeVisor-{Guid.NewGuid():N}.cvproj");
+        try
+        {
+            CodeVisorProjectStore.Save(project, tempPath);
+
+            TypeDefinition loadedOwner = CodeVisorProjectStore.Load(tempPath).Types.Single();
+            MethodGraph loadedMethod = loadedOwner.Methods.Single();
+            Assert.Equal(dictionaryType, loadedOwner.Members.Single(member => member.Name == "Items").Type);
+            Assert.Equal(nullableMember.Type, loadedOwner.Members.Single(member => member.Name == "OptionalName").Type);
+            Assert.Equal(dictionaryType, loadedMethod.ReturnType);
+            Assert.Equal(dictionaryType, loadedMethod.Parameters.Single().Type);
+            Assert.Equal(
+                dictionaryType,
+                Assert.IsType<DeclareVariablePayload>(loadedMethod.Nodes
+                    .Single(node => node.Id == variable.Id).Payload).Type);
+            Assert.Equal(
+                dictionaryType,
+                Assert.IsType<ConstructObjectPayload>(loadedMethod.Nodes
+                    .Single(node => node.Id == construction.Id).Payload).TargetType);
+            Assert.Equal(
+                dictionaryType,
+                Assert.IsType<TypeReferencePayload>(loadedMethod.Nodes
+                    .Single(node => node.Id == typeReference.Id).Payload).Type);
+
+            string generated = loadedOwner.Generate().SourceCode;
+            Assert.Contains("#nullable enable", generated, StringComparison.Ordinal);
+            Assert.Contains("string? OptionalName;", generated, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+                File.Delete(tempPath);
+        }
+    }
+
+    [Fact]
+    public void ClrTypeReferencesDistinguishNullableReferencesAndValues()
+    {
+        TypeRef nonNullableString = ClrTypeResolver.BindIdentity(new TypeRef("string"));
+        TypeRef nullableString = ClrTypeResolver.BindIdentity(new TypeRef("string?"));
+        TypeRef nullableInt = ClrTypeResolver.BindIdentity(new TypeRef("int?"));
+        TypeRef nullableArgument = ClrTypeResolver.BindIdentity(
+            new TypeRef("System.Collections.Generic.List<string?>"));
+
+        Assert.Equal(TypeNullability.NonNullable, nonNullableString.Nullability);
+        Assert.Equal(TypeNullability.NullableReference, nullableString.Nullability);
+        Assert.Equal(TypeNullability.NullableValue, nullableInt.Nullability);
+        Assert.Equal("string?", nullableString.ToString());
+        Assert.Equal("int?", nullableInt.ToString());
+        Assert.Equal(nonNullableString.ClrTypeIdentity, nullableString.ClrTypeIdentity);
+        Assert.NotEqual(ClrTypeResolver.Resolve("int").Identity, nullableInt.ClrTypeIdentity);
+        Assert.Equal(
+            TypeNullability.NullableReference,
+            Assert.Single(nullableArgument.GenericArguments).Nullability);
+
+        TypeDefinition projectType = new() { Name = "ReferenceType" };
+        TypeRef nullableProjectType = new ProjectTypeResolver([projectType])
+            .BindIdentity(new TypeRef("ReferenceType?"), projectType.Namespace);
+        Assert.Equal(TypeNullability.NullableReference, nullableProjectType.Nullability);
+        Assert.Equal("ReferenceType?", nullableProjectType.ToString());
+    }
+
+    [Fact]
+    public void TypeKindsPersistGenerateAndBuildInterfacesStructsAndEnums()
+    {
+        ScriptProject project = new();
+        TypeDefinition contract = new()
+        {
+            Name = "IResettable",
+            Namespace = "Declarations",
+            DeclarationKind = TypeDeclarationKind.Interface
+        };
+        contract.AddMethod(MethodGraph.Create("Reset", TypeRef.Void));
+
+        TypeDefinition implementation = new()
+        {
+            Name = "Resettable",
+            Namespace = "Declarations"
+        };
+        implementation.ReplaceInterfaces([new TypeRef("IResettable")]);
+        implementation.AddMethod(MethodGraph.Create("Reset", TypeRef.Void));
+
+        TypeDefinition valueType = new()
+        {
+            Name = "ResettableValue",
+            Namespace = "Declarations",
+            DeclarationKind = TypeDeclarationKind.Struct
+        };
+        valueType.ReplaceInterfaces([new TypeRef("IResettable")]);
+        valueType.AddMethod(MethodGraph.Create("Reset", TypeRef.Void));
+
+        TypeDefinition enumType = new()
+        {
+            Name = "ColorCode",
+            Namespace = "Declarations",
+            DeclarationKind = TypeDeclarationKind.Enum
+        };
+        EnumValueDefinition red = enumType.AddEnumValue("Red");
+        enumType.AddEnumValue("Blue");
+        project.AddType(contract);
+        project.AddType(implementation);
+        project.AddType(valueType);
+        project.AddType(enumType);
+
+        string projectPath = Path.Combine(
+            Path.GetTempPath(),
+            $"CodeVisor-{Guid.NewGuid():N}.cvproj");
+        string assemblyPath = Path.ChangeExtension(projectPath, ".dll");
+        try
+        {
+            CodeVisorProjectStore.Save(project, projectPath);
+            ScriptProject loadedProject = CodeVisorProjectStore.Load(projectPath);
+
+            TypeDefinition loadedContract = loadedProject.Types.Single(type => type.Name == "IResettable");
+            TypeDefinition loadedImplementation = loadedProject.Types.Single(type => type.Name == "Resettable");
+            TypeDefinition loadedValueType = loadedProject.Types.Single(type => type.Name == "ResettableValue");
+            TypeDefinition loadedEnum = loadedProject.Types.Single(type => type.Name == "ColorCode");
+            Assert.Equal(TypeDeclarationKind.Interface, loadedContract.DeclarationKind);
+            Assert.Equal(TypeDeclarationKind.Struct, loadedValueType.DeclarationKind);
+            Assert.Equal(TypeDeclarationKind.Enum, loadedEnum.DeclarationKind);
+            Assert.Equal(loadedContract.Id, Assert.Single(loadedImplementation.Interfaces).ProjectTypeId);
+            Assert.Equal(loadedContract.Id, Assert.Single(loadedValueType.Interfaces).ProjectTypeId);
+            Assert.Equal(red.Id, loadedEnum.EnumValues[0].Id);
+
+            string generated = loadedProject.Generate().SourceCode;
+            Assert.Contains("public interface IResettable", generated, StringComparison.Ordinal);
+            Assert.Contains("public struct ResettableValue : IResettable", generated, StringComparison.Ordinal);
+            Assert.Contains("public class Resettable : IResettable", generated, StringComparison.Ordinal);
+            Assert.Contains("public enum ColorCode", generated, StringComparison.Ordinal);
+            Assert.Contains("Red,", generated, StringComparison.Ordinal);
+            Assert.DoesNotContain(
+                RoslynSemanticValidator.Validate([(generated, [])]),
+                diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+
+            string legacyProjectPath = Path.ChangeExtension(projectPath, ".legacy.cvproj");
+            JsonObject legacyJson = JsonNode.Parse(File.ReadAllText(projectPath))!.AsObject();
+            legacyJson["SchemaVersion"] = 6;
+            JsonObject legacyClass = legacyJson["Types"]!.AsArray()
+                .Select(node => node!.AsObject())
+                .Single(type => type["Name"]!.GetValue<string>() == "Resettable");
+            legacyClass.Remove("DeclarationKind");
+            legacyClass.Remove("Interfaces");
+            legacyClass.Remove("EnumValues");
+            File.WriteAllText(legacyProjectPath, legacyJson.ToJsonString());
+            try
+            {
+                ScriptProject legacyLoaded = CodeVisorProjectStore.Load(legacyProjectPath);
+                Assert.Equal(
+                    TypeDeclarationKind.Class,
+                    legacyLoaded.Types.Single(type => type.Name == "Resettable").DeclarationKind);
+            }
+            finally
+            {
+                if (File.Exists(legacyProjectPath))
+                    File.Delete(legacyProjectPath);
+            }
+
+            BuildResult build = BuildExportService.BuildDll(loadedProject, assemblyPath);
+            Assert.True(build.Success, string.Join(Environment.NewLine, build.Diagnostics));
+            Assert.True(File.Exists(assemblyPath));
+        }
+        finally
+        {
+            if (File.Exists(projectPath))
+                File.Delete(projectPath);
+            if (File.Exists(assemblyPath))
+                File.Delete(assemblyPath);
+        }
+    }
+
+    [Fact]
+    public void TypeDefinitionsRejectMembersThatConflictWithTheirKind()
+    {
+        TypeDefinition interfaceType = new()
+        {
+            DeclarationKind = TypeDeclarationKind.Interface
+        };
+        TypeDefinition enumType = new()
+        {
+            DeclarationKind = TypeDeclarationKind.Enum
+        };
+
+        Assert.Throws<InvalidOperationException>(
+            () => interfaceType.AddMember(MemberKind.Field, "field"));
+        Assert.Throws<InvalidOperationException>(
+            () => enumType.AddMember(MemberKind.AutoProperty, "property"));
+        Assert.Throws<InvalidOperationException>(
+            () => enumType.AddMethod(MethodGraph.Create("Execute", TypeRef.Void)));
+        Assert.Throws<InvalidOperationException>(
+            () => enumType.ReplaceInterfaces([new TypeRef("IDisposable")]));
+    }
+
+    [Fact]
+    public void TypeEditorCanConvertAnEmptyClassIntoAnEnum()
+    {
+        ProjectViewModel viewModel = new(new ScriptProject());
+        TypeDefinition type = Assert.IsType<TypeDefinition>(viewModel.SelectedType);
+        viewModel.SelectedTypeName = "Status";
+        viewModel.SelectedTypeDeclarationKind = TypeDeclarationKind.Enum;
+        viewModel.DeleteMethodCommand.Execute(null);
+
+        viewModel.SaveTypeCommand.Execute(null);
+        Assert.Equal(TypeDeclarationKind.Enum, type.DeclarationKind);
+        Assert.Empty(type.Methods);
+
+        viewModel.AddEnumValueCommand.Execute(null);
+        viewModel.SelectedEnumValueName = "Ready";
+        viewModel.SaveEnumValueCommand.Execute(null);
+        Assert.Equal("Ready", Assert.Single(type.EnumValues).Name);
+    }
+
+    [Fact]
+    public void TypeReferenceInputsDriveVariableCollectionAndCastTypes()
+    {
+        TypeDefinition owner = new() { Name = "TypeInputs" };
+        MethodGraph method = MethodGraph.Create("Execute", TypeRef.Void);
+        GraphNode typeReference = GraphNode.TypeReference(TypeRef.String);
+        GraphNode declaration = GraphNode.DeclareVariable(TypeRef.Int, "text");
+        GraphNode list = GraphNode.ListLiteral(TypeRef.Int);
+        GraphNode array = GraphNode.ArrayLiteral(TypeRef.Int);
+        GraphNode cast = GraphNode.Cast(TypeRef.Int);
+        foreach (GraphNode node in new[] { typeReference, declaration, list, array, cast })
+            method.AddNode(node);
+
+        Assert.True(method.TryConnect(
+            typeReference.GetPort(TypeReferencePayload.Value).Id,
+            declaration.GetPort(DeclareVariablePayload.TypeInput).Id,
+            out _));
+        Assert.True(method.TryConnect(
+            typeReference.GetPort(TypeReferencePayload.Value).Id,
+            list.GetPort(ListLiteralPayload.TypeInput).Id,
+            out _));
+        Assert.True(method.TryConnect(
+            typeReference.GetPort(TypeReferencePayload.Value).Id,
+            array.GetPort(ArrayLiteralPayload.TypeInput).Id,
+            out _));
+        Assert.True(method.TryConnect(
+            typeReference.GetPort(TypeReferencePayload.Value).Id,
+            cast.GetPort(CastPayload.TypeInput).Id,
+            out _));
+        owner.AddMethod(method);
+
+        StringBuilder generated = new();
+        EmitContext emitContext = new(generated, method, []);
+        emitContext.EmitStatement(declaration);
+
+        Assert.Contains("string text;", generated.ToString(), StringComparison.Ordinal);
+        Assert.Equal("new List<string> {  }", emitContext.EmitExpression(list));
+        Assert.Equal("new string[] {  }", emitContext.EmitExpression(array));
+        Assert.Equal("(string)default", emitContext.EmitExpression(cast));
+
+        MethodCanvasViewModel canvas = new(owner, method, [owner]);
+        NodeViewModel listViewModel = Assert.Single(canvas.Nodes, node => node.Model.Id == list.Id);
+        NodeViewModel arrayViewModel = Assert.Single(canvas.Nodes, node => node.Model.Id == array.Id);
+        NodeViewModel castViewModel = Assert.Single(canvas.Nodes, node => node.Model.Id == cast.Id);
+        NodeViewModel declarationViewModel = Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Id == declaration.Id);
+        Assert.Equal("List<string>", Assert.Single(listViewModel.Outputs).ResolvedType?.ToString());
+        Assert.Equal("string[]", Assert.Single(arrayViewModel.Outputs).ResolvedType?.ToString());
+        Assert.Equal("string", Assert.Single(castViewModel.Outputs).ResolvedType?.ToString());
+        Assert.Equal("Declare string text", declarationViewModel.Title);
+    }
+
+    [Fact]
+    public void RuntimeMethodSignaturesPreserveGenericReturnArguments()
+    {
+        TypeDefinition owner = new() { Name = "GenericMethods" };
+        MethodGraph graph = MethodGraph.Create("Execute", TypeRef.Void);
+        GraphNode construct = GraphNode.ConstructObject(ClrTypeResolver.BindIdentity(
+            new TypeRef("System.Collections.Generic.List<int>")));
+        GraphNode invoke = GraphNode.InvokeMethod("Missing");
+        graph.AddNode(construct);
+        graph.AddNode(invoke);
+        Assert.True(graph.TryConnect(
+            construct.GetPort(ConstructObjectPayload.Instance).Id,
+            invoke.GetPort(InvokeMethodPayload.Target).Id,
+            out _));
+        owner.AddMethod(graph);
+        MethodCanvasViewModel canvas = new(owner, graph, [owner]);
+        NodeViewModel invokeVm = Assert.Single(canvas.Nodes, node => node.Model.Id == invoke.Id);
+        NodeSymbolOption method = Assert.Single(
+            invokeVm.SymbolOptions,
+            option => option.Name == "AsReadOnly");
+
+        invokeVm.SelectedSymbol = method;
+
+        InvokeMethodPayload selected = Assert.IsType<InvokeMethodPayload>(invoke.Payload);
+        TypeRef returnType = Assert.IsType<TypeRef>(selected.ReturnType);
+        TypeRef returnArgument = Assert.Single(returnType.GenericArguments);
+        Assert.Equal("int", returnArgument.Name);
+        Assert.NotNull(returnArgument.ClrTypeIdentity);
     }
 
     [Fact]
@@ -309,7 +683,74 @@ public class GraphBaselineTests
         Assert.Contains(diagnostics, diagnostic =>
             diagnostic.Code == "GRAPH001" &&
             diagnostic.NodeId == returnNode.Id &&
-            diagnostic.PortId == returnNode.GetPort(ReturnPayload.Value).Id);
+            diagnostic.PortId == returnNode.GetPort(ReturnPayload.Value).Id &&
+            diagnostic.Category == GraphDiagnosticCategory.Structural &&
+            diagnostic.Impact == GraphDiagnosticImpact.NonBlocking);
+    }
+
+    [Fact]
+    public void PreviewRemainsAvailableForNonBlockingStructuralErrors()
+    {
+        TypeDefinition owner = new() { Name = "Preview" };
+        MethodGraph graph = MethodGraph.Create("Execute", TypeRef.Int);
+        GraphNode returnNode = GraphNode.Return(true);
+        graph.AddNode(returnNode);
+        Assert.True(graph.TryConnect(
+            graph.Entry.GetPort(EntryPayload.ExecOut).Id,
+            returnNode.GetPort(ReturnPayload.ExecIn).Id,
+            out _));
+        owner.AddMethod(graph);
+
+        MethodCanvasViewModel canvas = new(owner, graph, [owner]);
+
+        Assert.Contains(canvas.Diagnostics, diagnostic =>
+            diagnostic.Code == "GRAPH001" &&
+            diagnostic.Impact == GraphDiagnosticImpact.NonBlocking);
+        Assert.Contains("return default;", canvas.GeneratedCSharpPreview, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CyclesAreMarkedAsBlockingCodeGeneration()
+    {
+        MethodGraph graph = MethodGraph.Create("Execute", TypeRef.Void);
+        GraphNode first = GraphNode.BinaryOperator(BinaryOperatorKind.Add);
+        GraphNode second = GraphNode.BinaryOperator(BinaryOperatorKind.Add);
+        graph.AddNode(first);
+        graph.AddNode(second);
+        List<GraphEdge> edges = (List<GraphEdge>)typeof(MethodGraph)
+            .GetField("_edges", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(graph)!;
+        edges.Add(new GraphEdge
+        {
+            SourcePortId = first.GetPort(BinaryOperatorPayload.Result).Id,
+            TargetPortId = second.GetPort(BinaryOperatorPayload.A).Id
+        });
+        edges.Add(new GraphEdge
+        {
+            SourcePortId = second.GetPort(BinaryOperatorPayload.Result).Id,
+            TargetPortId = first.GetPort(BinaryOperatorPayload.A).Id
+        });
+
+        GraphDiagnostic[] cycles = new AcyclicGraphRule().Validate(graph).ToArray();
+
+        Assert.Equal(2, cycles.Length);
+        Assert.All(cycles, cycle =>
+        {
+            Assert.Equal(GraphDiagnosticCategory.Structural, cycle.Category);
+            Assert.Equal(GraphDiagnosticImpact.BlocksCodeGeneration, cycle.Impact);
+        });
+    }
+
+    [Fact]
+    public void RoslynDiagnosticsHaveCompilationCategory()
+    {
+        List<GraphDiagnostic> diagnostics = RoslynSemanticValidator.Validate(
+            [("public class Broken { public void Run() { Missing(); } }", [])]);
+
+        Assert.Contains(diagnostics, diagnostic =>
+            diagnostic.Code == "CS0103" &&
+            diagnostic.Category == GraphDiagnosticCategory.Compilation &&
+            diagnostic.Impact == GraphDiagnosticImpact.NonBlocking);
     }
 
     [Fact]
@@ -375,11 +816,256 @@ public class GraphBaselineTests
     }
 
     [Fact]
+    public void PortKeyMatchingRequiresTheSameCategory()
+    {
+        NodePort dataPort = NodePort.FromKey(PortKey.DataIn("Value"));
+
+        Assert.True(dataPort.Matches(PortKey.DataIn("Value")));
+        Assert.False(dataPort.Matches(
+            new PortKey("Value", PortDirection.Input, PortCategory.Execution)));
+    }
+
+    [Fact]
     public void InvalidConnectionIdsFailWithoutThrowing()
     {
         MethodGraph graph = MethodGraph.Create("Execute", TypeRef.Void);
 
         Assert.False(graph.TryConnect(Guid.NewGuid(), Guid.NewGuid(), out _));
+    }
+
+    [Fact]
+    public void TryConnectReportsCategoryAndCycleFailures()
+    {
+        MethodGraph graph = MethodGraph.Create("Execute", TypeRef.Void);
+        GraphNode first = GraphNode.WhileLoop();
+        GraphNode second = GraphNode.WhileLoop();
+        graph.AddNode(first);
+        graph.AddNode(second);
+
+        Assert.False(graph.TryConnect(
+            graph.Entry.GetPort(EntryPayload.ExecOut).Id,
+            second.GetPort(WhileLoopPayload.Condition).Id,
+            out _,
+            out ConnectionFailureReason categoryFailure));
+        Assert.Equal(ConnectionFailureReason.CategoryMismatch, categoryFailure);
+
+        Assert.True(graph.TryConnect(
+            first.GetPort(WhileLoopPayload.Completed).Id,
+            second.GetPort(WhileLoopPayload.ExecIn).Id,
+            out _,
+            out ConnectionFailureReason successfulConnection));
+        Assert.Equal(ConnectionFailureReason.None, successfulConnection);
+
+        Assert.False(graph.TryConnect(
+            second.GetPort(WhileLoopPayload.Completed).Id,
+            first.GetPort(WhileLoopPayload.ExecIn).Id,
+            out _,
+            out ConnectionFailureReason cycleFailure));
+        Assert.Equal(ConnectionFailureReason.WouldCreateCycle, cycleFailure);
+    }
+
+    [Fact]
+    public void FailedCanvasConnectionDoesNotRefreshGraphCollections()
+    {
+        TypeDefinition owner = new() { Name = "ConnectionTest" };
+        MethodGraph graph = MethodGraph.Create("Execute", TypeRef.Int);
+        GraphNode returnNode = GraphNode.Return(true);
+        graph.AddNode(returnNode);
+        owner.AddMethod(graph);
+        MethodCanvasViewModel canvas = new(owner, graph, [owner]);
+
+        int nodeCollectionChanges = 0;
+        int diagnosticCollectionChanges = 0;
+        int modelChanges = 0;
+        canvas.Nodes.CollectionChanged += (_, _) => nodeCollectionChanges++;
+        canvas.Diagnostics.CollectionChanged += (_, _) => diagnosticCollectionChanges++;
+        canvas.ModelChanged += () => modelChanges++;
+
+        NodeViewModel entry = Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Payload is EntryPayload);
+        NodeViewModel result = Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Payload is ReturnPayload);
+        canvas.ConnectPortsCommand.Execute((
+            entry.Outputs.Single(port => port.Name == EntryPayload.ExecOut.Name),
+            result.Inputs.Single(port => port.Name == ReturnPayload.Value.Name)));
+
+        Assert.Equal("Connect ports of the same kind: data or execution.", canvas.StatusMessage);
+        Assert.Equal(0, nodeCollectionChanges);
+        Assert.Equal(0, diagnosticCollectionChanges);
+        Assert.Equal(0, modelChanges);
+    }
+
+    [Fact]
+    public void ConnectingAndDisconnectingPortsPreservesNodeViewModels()
+    {
+        TypeDefinition owner = new() { Name = "ConnectionTest" };
+        MethodGraph graph = MethodGraph.Create("Execute", TypeRef.Void);
+        GraphNode returnNode = GraphNode.Return(false);
+        graph.AddNode(returnNode);
+        owner.AddMethod(graph);
+        MethodCanvasViewModel canvas = new(owner, graph, [owner]);
+        NodeViewModel entry = Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Payload is EntryPayload);
+        NodeViewModel result = Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Payload is ReturnPayload);
+
+        canvas.ConnectPortsCommand.Execute((
+            entry.Outputs.Single(port => port.Name == EntryPayload.ExecOut.Name),
+            result.Inputs.Single(port => port.Name == ReturnPayload.ExecIn.Name)));
+
+        Assert.Same(entry, Assert.Single(canvas.Nodes, node => node.Model.Payload is EntryPayload));
+        Assert.Same(result, Assert.Single(canvas.Nodes, node => node.Model.Payload is ReturnPayload));
+        EdgeViewModel edge = Assert.Single(canvas.Edges);
+        canvas.DeleteConnectionCommand.Execute(edge);
+
+        Assert.Same(entry, Assert.Single(canvas.Nodes, node => node.Model.Payload is EntryPayload));
+        Assert.Same(result, Assert.Single(canvas.Nodes, node => node.Model.Payload is ReturnPayload));
+        Assert.Empty(canvas.Edges);
+    }
+
+    [Fact]
+    public void DeletingNodePreservesRemainingViewModelsAndDetachesDeletedNode()
+    {
+        TypeDefinition owner = new() { Name = "DeleteNodeTest" };
+        MethodGraph graph = MethodGraph.Create("Execute", TypeRef.Void);
+        GraphNode returnNode = GraphNode.Return(false);
+        graph.AddNode(returnNode);
+        owner.AddMethod(graph);
+        MethodCanvasViewModel canvas = new(owner, graph, [owner]);
+        NodeViewModel entry = Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Payload is EntryPayload);
+        NodeViewModel deleted = Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Payload is ReturnPayload);
+        canvas.ConnectPortsCommand.Execute((
+            entry.Outputs.Single(port => port.Name == EntryPayload.ExecOut.Name),
+            deleted.Inputs.Single(port => port.Name == ReturnPayload.ExecIn.Name)));
+
+        canvas.DeleteNodeCommand.Execute(deleted);
+        int workspaceChanges = 0;
+        canvas.WorkspaceChanged += () => workspaceChanges++;
+        deleted.Location = new Avalonia.Point(80, 90);
+
+        Assert.Same(entry, Assert.Single(canvas.Nodes));
+        Assert.DoesNotContain(canvas.Nodes, node => node.Model.Id == deleted.Model.Id);
+        Assert.Empty(canvas.Edges);
+        Assert.Equal(0, workspaceChanges);
+    }
+
+    [Fact]
+    public void ArrangeNodesUpdatesPositionsWithoutRebuildingOrRevalidating()
+    {
+        TypeDefinition owner = new() { Name = "ArrangeNodesTest" };
+        MethodGraph graph = MethodGraph.Create("Execute", TypeRef.Void);
+        GraphNode returnNode = GraphNode.Return(false);
+        graph.AddNode(returnNode);
+        owner.AddMethod(graph);
+        MethodCanvasViewModel canvas = new(owner, graph, [owner]);
+        NodeViewModel entry = Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Payload is EntryPayload);
+        NodeViewModel result = Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Payload is ReturnPayload);
+        entry.Location = new Avalonia.Point(900, 900);
+        result.Location = new Avalonia.Point(950, 950);
+
+        int nodeCollectionChanges = 0;
+        int diagnosticCollectionChanges = 0;
+        int previewCollectionChanges = 0;
+        int workspaceChanges = 0;
+        canvas.Nodes.CollectionChanged += (_, _) => nodeCollectionChanges++;
+        canvas.Diagnostics.CollectionChanged += (_, _) => diagnosticCollectionChanges++;
+        canvas.PreviewLines.CollectionChanged += (_, _) => previewCollectionChanges++;
+        canvas.WorkspaceChanged += () => workspaceChanges++;
+
+        canvas.ArrangeNodesCommand.Execute(null);
+
+        IReadOnlyDictionary<Guid, (float X, float Y)> layout = graph.CalculateSpineLayout();
+        Assert.Same(entry, Assert.Single(canvas.Nodes, node => node.Model.Payload is EntryPayload));
+        Assert.Same(result, Assert.Single(canvas.Nodes, node => node.Model.Payload is ReturnPayload));
+        Assert.Equal(new Avalonia.Point(layout[entry.Model.Id].X, layout[entry.Model.Id].Y), entry.Location);
+        Assert.Equal(new Avalonia.Point(layout[result.Model.Id].X, layout[result.Model.Id].Y), result.Location);
+        Assert.Equal(0, nodeCollectionChanges);
+        Assert.Equal(0, diagnosticCollectionChanges);
+        Assert.Equal(0, previewCollectionChanges);
+        Assert.Equal(1, workspaceChanges);
+    }
+
+    [Fact]
+    public void AddingNodePreservesExistingNodeAndEdgeViewModels()
+    {
+        TypeDefinition owner = new() { Name = "AddNodeTest" };
+        MethodGraph graph = MethodGraph.Create("Execute", TypeRef.Void);
+        GraphNode returnNode = GraphNode.Return(false);
+        graph.AddNode(returnNode);
+        Assert.True(graph.TryConnect(
+            graph.Entry.GetPort(EntryPayload.ExecOut).Id,
+            returnNode.GetPort(ReturnPayload.ExecIn).Id,
+            out _));
+        owner.AddMethod(graph);
+        MethodCanvasViewModel canvas = new(owner, graph, [owner]);
+        NodeViewModel entry = Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Payload is EntryPayload);
+        NodeViewModel result = Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Payload is ReturnPayload);
+        EdgeViewModel edge = Assert.Single(canvas.Edges);
+        canvas.SetNodeCreationLocation(new Avalonia.Point(500, 400));
+
+        GraphNode literal = GraphNode.Literal(TypeRef.Int, "1");
+        canvas.AddNode(literal);
+
+        Assert.Same(entry, Assert.Single(canvas.Nodes, node => node.Model.Payload is EntryPayload));
+        Assert.Same(result, Assert.Single(canvas.Nodes, node => node.Model.Payload is ReturnPayload));
+        Assert.Same(edge, Assert.Single(canvas.Edges));
+        NodeViewModel added = Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Id == literal.Id);
+        Assert.Equal(new Avalonia.Point(500, 400), added.Location);
+    }
+
+    [Fact]
+    public void ChangingCollectionItemCountReplacesOnlyTheDynamicPortNode()
+    {
+        TypeDefinition owner = new() { Name = "CollectionNodeTest" };
+        MethodGraph graph = MethodGraph.Create("Execute", TypeRef.Void);
+        GraphNode list = GraphNode.Create(new ListLiteralPayload(TypeRef.Int, 1));
+        GraphNode literal = GraphNode.Literal(TypeRef.Int, "1");
+        graph.AddNode(list);
+        graph.AddNode(literal);
+        Assert.True(graph.TryConnect(
+            literal.GetPort(LiteralPayload.Value).Id,
+            list.GetPort(ListLiteralPayload.Item(0)).Id,
+            out _));
+        owner.AddMethod(graph);
+        MethodCanvasViewModel canvas = new(owner, graph, [owner]);
+        NodeViewModel originalList = Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Id == list.Id);
+        NodeViewModel literalViewModel = Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Id == literal.Id);
+
+        originalList.AddCollectionItemCommand.Execute(null);
+
+        NodeViewModel updatedList = Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Id == list.Id);
+        Assert.NotSame(originalList, updatedList);
+        Assert.Same(literalViewModel, Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Id == literal.Id));
+        Assert.Contains(updatedList.Inputs, port => port.Name == ListLiteralPayload.Item(1).Name);
+        EdgeViewModel edge = Assert.Single(canvas.Edges);
+        Assert.Same(literalViewModel.Outputs.Single(), edge.Source);
+        Assert.Same(updatedList.Inputs.Single(port => port.Name == ListLiteralPayload.Item(0).Name), edge.Target);
     }
 
     [Fact]
@@ -531,22 +1217,45 @@ public class GraphBaselineTests
     }
 
     [Fact]
-    public void IsAndAsRejectNonTypeReferenceTypeInputs()
+    public void TypeReferenceInputsRejectNonTypeReferenceSources()
     {
         MethodGraph graph = MethodGraph.Create("Execute", TypeRef.Void);
         GraphNode source = GraphNode.RawFallback("new object()", isStatement: false);
         GraphNode invalidType = GraphNode.Literal(TypeRef.String, "\"text\"");
         GraphNode isNode = GraphNode.Is();
+        GraphNode declaration = GraphNode.DeclareVariable(TypeRef.Int, "value");
+        GraphNode list = GraphNode.ListLiteral(TypeRef.Int);
+        GraphNode array = GraphNode.ArrayLiteral(TypeRef.Int);
+        GraphNode cast = GraphNode.Cast(TypeRef.Int);
         graph.AddNode(source);
         graph.AddNode(invalidType);
         graph.AddNode(isNode);
+        graph.AddNode(declaration);
+        graph.AddNode(list);
+        graph.AddNode(array);
+        graph.AddNode(cast);
         Assert.True(graph.TryConnect(source.GetPort(RawCodeFallbackPayload.Result).Id,
             isNode.GetPort(IsPayload.Value).Id, out _));
         Assert.True(graph.TryConnect(invalidType.GetPort(LiteralPayload.Value).Id,
             isNode.GetPort(IsPayload.Type).Id, out _));
+        Assert.True(graph.TryConnect(invalidType.GetPort(LiteralPayload.Value).Id,
+            declaration.GetPort(DeclareVariablePayload.TypeInput).Id, out _));
+        Assert.True(graph.TryConnect(invalidType.GetPort(LiteralPayload.Value).Id,
+            list.GetPort(ListLiteralPayload.TypeInput).Id, out _));
+        Assert.True(graph.TryConnect(invalidType.GetPort(LiteralPayload.Value).Id,
+            array.GetPort(ArrayLiteralPayload.TypeInput).Id, out _));
+        Assert.True(graph.TryConnect(invalidType.GetPort(LiteralPayload.Value).Id,
+            cast.GetPort(CastPayload.TypeInput).Id, out _));
 
-        Assert.Contains(StructuralValidator.Validate(graph), diagnostic =>
-            diagnostic.Code == "GRAPH004" && diagnostic.NodeId == isNode.Id);
+        GraphDiagnostic[] diagnostics = StructuralValidator.Validate(graph)
+            .Where(diagnostic => diagnostic.Code == "GRAPH004")
+            .ToArray();
+        Assert.Equal(5, diagnostics.Length);
+        Assert.Contains(diagnostics, diagnostic => diagnostic.NodeId == isNode.Id);
+        Assert.Contains(diagnostics, diagnostic => diagnostic.NodeId == declaration.Id);
+        Assert.Contains(diagnostics, diagnostic => diagnostic.NodeId == list.Id);
+        Assert.Contains(diagnostics, diagnostic => diagnostic.NodeId == array.Id);
+        Assert.Contains(diagnostics, diagnostic => diagnostic.NodeId == cast.Id);
     }
 
     [Fact]
@@ -564,6 +1273,9 @@ public class GraphBaselineTests
             out _));
         owner.AddMethod(graph);
         MethodCanvasViewModel canvas = new(owner, graph, [owner]);
+        NodeViewModel entryVm = Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Payload is EntryPayload);
         NodeViewModel invokeVm = Assert.Single(canvas.Nodes, node => node.Model.Id == invoke.Id);
         NodeSymbolOption abs = invokeVm.SymbolOptions.First(option => option.Name == "Abs");
 
@@ -575,6 +1287,12 @@ public class GraphBaselineTests
         Assert.Equal(abs.SymbolKey, selected.MethodSymbolKey);
         Assert.Equal(1, selected.ArgumentCount);
         Assert.Contains(invoke.Ports, port => port.Matches(InvokeMethodPayload.Arg(0)));
+        Assert.Same(entryVm, Assert.Single(
+            canvas.Nodes,
+            node => node.Model.Payload is EntryPayload));
+        NodeViewModel refreshedInvoke = Assert.Single(canvas.Nodes, node => node.Model.Id == invoke.Id);
+        Assert.NotSame(invokeVm, refreshedInvoke);
+        Assert.Contains(refreshedInvoke.Inputs, port => port.Name == InvokeMethodPayload.Arg(0).Name);
     }
 
     [Fact]
@@ -759,7 +1477,7 @@ public class GraphBaselineTests
 
             string identity = Assert.IsType<string>(member.Type.ClrTypeIdentity);
             JsonObject serialized = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
-            Assert.Equal(6, serialized["SchemaVersion"]!.GetValue<int>());
+            Assert.Equal(7, serialized["SchemaVersion"]!.GetValue<int>());
             Assert.Equal(
                 identity,
                 serialized["Types"]![0]!["Members"]![0]!["Type"]!["ClrTypeIdentity"]!
@@ -1538,7 +2256,7 @@ public class GraphBaselineTests
             CodeVisorProjectStore.Save(project, tempPath);
 
             JsonObject root = JsonNode.Parse(File.ReadAllText(tempPath))!.AsObject();
-            Assert.Equal(6, root["SchemaVersion"]!.GetValue<int>());
+            Assert.Equal(7, root["SchemaVersion"]!.GetValue<int>());
             JsonArray nodes = root["Types"]![0]!["Methods"]![0]!["Nodes"]!.AsArray();
             JsonObject serializedLiteral = nodes
                 .Select(node => node!.AsObject())

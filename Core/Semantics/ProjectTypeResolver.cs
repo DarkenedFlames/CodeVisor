@@ -25,7 +25,7 @@ public sealed class ProjectTypeResolver(IEnumerable<TypeDefinition> projectTypes
         if (reference.ClrTypeIdentity is not null)
             return new(ProjectTypeResolutionStatus.NotFound);
 
-        string name = reference.Name.Trim();
+        string name = GetLookupName(reference);
         if (name.Length == 0)
             return new(ProjectTypeResolutionStatus.NotFound);
 
@@ -45,8 +45,10 @@ public sealed class ProjectTypeResolver(IEnumerable<TypeDefinition> projectTypes
 
     public TypeRef BindIdentity(TypeRef reference, string? preferredNamespace = null)
     {
-        if (reference.ProjectTypeId is not null || reference.ClrTypeIdentity is not null)
-            return reference;
+        if (reference.ProjectTypeId is not null)
+            return BindProjectTypeNullability(reference);
+        if (reference.ClrTypeIdentity is not null)
+            return ClrTypeResolver.BindIdentity(reference);
 
         ProjectTypeResolution resolution = Resolve(reference, preferredNamespace);
         if (resolution.Type is not { } type)
@@ -56,7 +58,14 @@ public sealed class ProjectTypeResolver(IEnumerable<TypeDefinition> projectTypes
         if (!reference.Name.Contains('.', StringComparison.Ordinal) &&
             !string.Equals(type.Namespace, preferredNamespace, StringComparison.Ordinal))
             return reference;
-        return reference with { ProjectTypeId = type.Id };
+        return reference with
+        {
+            Name = GetLookupName(reference),
+            ProjectTypeId = type.Id,
+            Nullability = IsNullable(reference)
+                ? TypeNullability.NullableReference
+                : TypeNullability.NonNullable
+        };
     }
 
     public void BindKnownReferences()
@@ -65,6 +74,8 @@ public sealed class ProjectTypeResolver(IEnumerable<TypeDefinition> projectTypes
         {
             if (type.BaseType is { } baseType)
                 type.BaseType = BindIdentity(baseType, type.Namespace);
+            type.ReplaceInterfaces(type.Interfaces.Select(reference =>
+                BindIdentity(reference, type.Namespace)));
             foreach (MemberDefinition member in type.Members)
                 member.Type = BindIdentity(member.Type, type.Namespace);
 
@@ -108,4 +119,23 @@ public sealed class ProjectTypeResolver(IEnumerable<TypeDefinition> projectTypes
         => string.IsNullOrWhiteSpace(type.Namespace)
             ? type.Name
             : $"{type.Namespace}.{type.Name}";
+
+    private static TypeRef BindProjectTypeNullability(TypeRef reference)
+    {
+        string name = GetLookupName(reference);
+        TypeNullability nullability = IsNullable(reference)
+            ? TypeNullability.NullableReference
+            : TypeNullability.NonNullable;
+        return reference with { Name = name, Nullability = nullability };
+    }
+
+    private static string GetLookupName(TypeRef reference)
+    {
+        string name = reference.Name.Trim();
+        return name.EndsWith('?') ? name[..^1] : name;
+    }
+
+    private static bool IsNullable(TypeRef reference)
+        => reference.Nullability is TypeNullability.NullableReference or TypeNullability.NullableValue ||
+           reference.Name.EndsWith('?');
 }

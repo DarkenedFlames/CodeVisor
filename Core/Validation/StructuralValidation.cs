@@ -4,12 +4,27 @@ namespace CodeVisor.Core.Validation;
 
 public enum DiagnosticSeverity { Warning, Error }
 
+public enum GraphDiagnosticCategory
+{
+    Structural,
+    Identity,
+    Compilation
+}
+
+public enum GraphDiagnosticImpact
+{
+    NonBlocking,
+    BlocksCodeGeneration
+}
+
 public record GraphDiagnostic(
     Guid? NodeId,
     Guid? PortId,
     DiagnosticSeverity Severity,
     string Code,
-    string Message
+    string Message,
+    GraphDiagnosticCategory Category,
+    GraphDiagnosticImpact Impact
 );
 
 public interface IStructuralRule
@@ -50,7 +65,9 @@ public class RequiredInputConnectedRule : IStructuralRule
                     port.Id,
                     DiagnosticSeverity.Error,
                     "GRAPH001",
-                    $"Required input '{port.Name}' is not connected.");
+                    $"Required input '{port.Name}' is not connected.",
+                    GraphDiagnosticCategory.Structural,
+                    GraphDiagnosticImpact.NonBlocking);
             }
     }
 }
@@ -63,6 +80,10 @@ public sealed class TypeReferenceInputRule : IStructuralRule
         {
             PortKey? typeInput = node.Payload switch
             {
+                DeclareVariablePayload => DeclareVariablePayload.TypeInput,
+                ListLiteralPayload => ListLiteralPayload.TypeInput,
+                ArrayLiteralPayload => ArrayLiteralPayload.TypeInput,
+                CastPayload => CastPayload.TypeInput,
                 IsPayload => IsPayload.Type,
                 AsPayload => AsPayload.Type,
                 _ => null
@@ -77,7 +98,9 @@ public sealed class TypeReferenceInputRule : IStructuralRule
                 node.GetPort(key).Id,
                 DiagnosticSeverity.Error,
                 "GRAPH004",
-                "The type input must be connected to a Type Reference node.");
+                "The type input must be connected to a Type Reference node.",
+                GraphDiagnosticCategory.Structural,
+                GraphDiagnosticImpact.NonBlocking);
         }
     }
 }
@@ -113,7 +136,9 @@ public sealed class VariableIdentityRule : IStructuralRule
                 null,
                 DiagnosticSeverity.Error,
                 "GRAPH006",
-                $"Variable declaration '{declaration.DeclaredVariableName}' has an invalid identity.");
+                $"Variable declaration '{declaration.DeclaredVariableName}' has an invalid identity.",
+                GraphDiagnosticCategory.Identity,
+                GraphDiagnosticImpact.NonBlocking);
         }
 
         foreach (GraphNode node in graph.Nodes)
@@ -130,7 +155,9 @@ public sealed class VariableIdentityRule : IStructuralRule
                 null,
                 DiagnosticSeverity.Error,
                 "GRAPH005",
-                $"Variable reference '{reference.VariableName}' has no valid declaration identity.");
+                $"Variable reference '{reference.VariableName}' has no valid declaration identity.",
+                GraphDiagnosticCategory.Identity,
+                GraphDiagnosticImpact.NonBlocking);
         }
     }
 }
@@ -162,7 +189,9 @@ public sealed class ProjectTypeIdentityRule(
                     "GRAPH007",
                     reference.ProjectTypeId is null
                         ? $"Project type reference '{reference.Name}' is ambiguous."
-                        : $"Project type reference '{reference.Name}' has no matching declaration identity.");
+                        : $"Project type reference '{reference.Name}' has no matching declaration identity.",
+                    GraphDiagnosticCategory.Identity,
+                    GraphDiagnosticImpact.NonBlocking);
             }
         }
     }
@@ -193,7 +222,9 @@ public sealed class ClrTypeIdentityRule : IStructuralRule
                     "GRAPH009",
                     reference.ClrTypeIdentity is null
                         ? $"CLR type reference '{reference.Name}' is ambiguous."
-                        : $"CLR type reference '{reference.Name}' has no matching metadata identity.");
+                        : $"CLR type reference '{reference.Name}' has no matching metadata identity.",
+                    GraphDiagnosticCategory.Identity,
+                    GraphDiagnosticImpact.NonBlocking);
             }
         }
     }
@@ -209,6 +240,7 @@ public sealed class TypeDeclarationIdentityRule(
         {
             IEnumerable<TypeRef> references = new[] { type.BaseType }
                 .OfType<TypeRef>()
+                .Concat(type.Interfaces)
                 .Concat(type.Members.Select(member => member.Type))
                 .Concat(type.Methods.SelectMany(method =>
                     new[] { method.ReturnType }.Concat(method.Parameters.Select(parameter => parameter.Type))));
@@ -224,7 +256,9 @@ public sealed class TypeDeclarationIdentityRule(
                             null,
                             DiagnosticSeverity.Error,
                             "GRAPH009",
-                            $"CLR type reference '{reference.Name}' has no matching metadata identity.");
+                            $"CLR type reference '{reference.Name}' has no matching metadata identity.",
+                            GraphDiagnosticCategory.Identity,
+                            GraphDiagnosticImpact.NonBlocking);
                     }
                     continue;
                 }
@@ -242,7 +276,9 @@ public sealed class TypeDeclarationIdentityRule(
                         "GRAPH007",
                         reference.ProjectTypeId is null
                             ? $"Project type reference '{reference.Name}' is ambiguous."
-                            : $"Project type reference '{reference.Name}' has no matching declaration identity.");
+                            : $"Project type reference '{reference.Name}' has no matching declaration identity.",
+                        GraphDiagnosticCategory.Identity,
+                        GraphDiagnosticImpact.NonBlocking);
                 }
             }
         }
@@ -287,7 +323,9 @@ public sealed class ProjectSymbolIdentityRule(
                 null,
                 DiagnosticSeverity.Error,
                 "GRAPH008",
-                $"The referenced project {kind} is unavailable.");
+                $"The referenced project {kind} is unavailable.",
+                GraphDiagnosticCategory.Identity,
+                GraphDiagnosticImpact.NonBlocking);
         }
     }
 }
@@ -309,7 +347,9 @@ public class AcyclicGraphRule : IStructuralRule
                     null,
                     DiagnosticSeverity.Error,
                     "GRAPH002",
-                    $"{category} cycle detected. Wires cannot loop back into upstream nodes.");
+                    $"{category} cycle detected. Wires cannot loop back into upstream nodes.",
+                    GraphDiagnosticCategory.Structural,
+                    GraphDiagnosticImpact.BlocksCodeGeneration);
             }
     }
 
@@ -453,7 +493,9 @@ public class UnreachableNodeRule : IStructuralRule
                 null,
                 DiagnosticSeverity.Warning,
                 "GRAPH003",
-                "Node is unreachable from Entry and will not generate C# code.");
+                "Node is unreachable from Entry and will not generate C# code.",
+                GraphDiagnosticCategory.Structural,
+                GraphDiagnosticImpact.NonBlocking);
         }
     }
 }

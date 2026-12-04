@@ -21,6 +21,16 @@ public static class BuildExportService
         return true;
     }
 
+    public static bool ExportGeneratedSource(ScriptProject project, string path)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        GeneratedCodeResult generated = project.Generate();
+        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
+        File.WriteAllText(path, generated.SourceCode);
+        return true;
+    }
+
     public static BuildResult BuildDll(TypeDefinition type, string outputPath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -42,6 +52,29 @@ public static class BuildExportService
             emit.Success ? outputPath : null,
             [.. emit.Diagnostics.Where(diagnostic =>
             diagnostic.Severity is Microsoft.CodeAnalysis.DiagnosticSeverity.Error or Microsoft.CodeAnalysis.DiagnosticSeverity.Warning)]);
+    }
+
+    public static BuildResult BuildDll(ScriptProject project, string outputPath)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath) ?? ".");
+
+        SyntaxTree[] trees = [.. project.Types.Select(type =>
+            CSharpSyntaxTree.ParseText(type.Generate().SourceCode))];
+        string assemblyName = Path.GetFileNameWithoutExtension(outputPath);
+        CSharpCompilation compilation = CSharpCompilation.Create(
+            assemblyName,
+            trees,
+            ClrTypeResolver.MetadataReferences,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        EmitResult emit = compilation.Emit(outputPath);
+        return new BuildResult(
+            emit.Success,
+            emit.Success ? outputPath : null,
+            [.. emit.Diagnostics.Where(diagnostic =>
+                diagnostic.Severity is Microsoft.CodeAnalysis.DiagnosticSeverity.Error or
+                    Microsoft.CodeAnalysis.DiagnosticSeverity.Warning)]);
     }
 
 }

@@ -48,7 +48,10 @@ public static class ClrTypeResolver
             (MetadataReference)MetadataReference.CreateFromFile(path))];
         _typeCatalogCompilation = CSharpCompilation.Create(
             assemblyName: "CodeVisorTypeCatalog",
-            references: _metadataReferences);
+            references: _metadataReferences,
+            options: new CSharpCompilationOptions(
+                OutputKind.DynamicallyLinkedLibrary,
+                nullableContextOptions: NullableContextOptions.Enable));
         AppDomain.CurrentDomain.AssemblyLoad += CurrentDomain_AssemblyLoad;
     }
 
@@ -74,26 +77,47 @@ public static class ClrTypeResolver
         if (reference.ProjectTypeId is not null)
             return new(ClrTypeResolutionStatus.NotFound);
 
-        ClrTypeResolution resolution = Resolve(reference.Name);
+        ClrTypeResolution resolution = Resolve(reference.ToString());
         if (reference.ClrTypeIdentity is null)
             return resolution;
 
-        return resolution.Status == ClrTypeResolutionStatus.Resolved &&
-               string.Equals(resolution.Identity, reference.ClrTypeIdentity, StringComparison.Ordinal)
-            ? resolution
-            : new(ClrTypeResolutionStatus.StaleIdentity);
+        if (resolution.Status != ClrTypeResolutionStatus.Resolved ||
+            !string.Equals(resolution.Identity, reference.ClrTypeIdentity, StringComparison.Ordinal) ||
+            reference.Nullability != TypeNullability.Unspecified &&
+            resolution.Symbol is { } symbol &&
+            ApplySyntaxNullability(
+                ToTypeRef(symbol),
+                SyntaxFactory.ParseTypeName(reference.ToString())).Nullability != reference.Nullability)
+            return new(ClrTypeResolutionStatus.StaleIdentity);
+
+        return resolution;
     }
 
     public static TypeRef BindIdentity(TypeRef reference)
     {
-        if (reference.ProjectTypeId is not null || reference.ClrTypeIdentity is not null)
+        if (reference.ProjectTypeId is not null)
             return reference;
 
-        ClrTypeResolution resolution = Resolve(reference.Name);
-        return resolution.Status == ClrTypeResolutionStatus.Resolved &&
-               resolution.Identity is { } identity
-            ? reference with { ClrTypeIdentity = identity }
-            : reference;
+        ClrTypeResolution resolution = Resolve(reference.ToString());
+        if (resolution.Status != ClrTypeResolutionStatus.Resolved ||
+            resolution.Identity is not { } identity ||
+            resolution.Symbol is null ||
+            reference.ClrTypeIdentity is { } existingIdentity &&
+            !string.Equals(existingIdentity, identity, StringComparison.Ordinal))
+            return reference;
+
+        TypeRef resolvedType = ApplySyntaxNullability(
+            ToTypeRef(resolution.Symbol),
+            SyntaxFactory.ParseTypeName(reference.ToString()));
+        return reference with
+        {
+            Name = resolvedType.Nullability == TypeNullability.NullableValue
+                ? resolvedType.Name
+                : reference.Name,
+            ClrTypeIdentity = identity,
+            GenericArguments = resolvedType.GenericArguments,
+            Nullability = resolvedType.Nullability
+        };
     }
 
     public static string GetSymbolIdentity(MemberInfo member)
@@ -369,6 +393,91 @@ public static class ClrTypeResolver
 
         return $"{symbol.ContainingAssembly.Identity}|{symbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)}";
     }
+
+    private static TypeRef ToTypeRef(ITypeSymbol symbol)
+    {
+        TypeNullability nullability = GetNullability(symbol);
+        if (nullability == TypeNullability.NullableValue &&
+            symbol is INamedTypeSymbol nullableType &&
+            nullableType.TypeArguments.Length == 1)
+        {
+            TypeRef underlyingType = ToTypeRef(nullableType.TypeArguments[0]);
+            return new TypeRef($"{underlyingType.Name.TrimEnd('?')}?", ClrTypeIdentity: GetIdentity(symbol))
+            {
+                GenericArguments = GetGenericArguments(symbol),
+                Nullability = nullability
+            };
+        }
+
+        string name = symbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)
+            .Replace("global::", string.Empty, StringComparison.Ordinal);
+        if (nullability == TypeNullability.NullableReference && name.EndsWith('?'))
+            name = name[..^1];
+
+        return new TypeRef(name, ClrTypeIdentity: GetIdentity(symbol))
+        {
+            GenericArguments = GetGenericArguments(symbol),
+            Nullability = nullability
+        };
+    }
+
+    private static ImmutableArray<TypeRef> GetGenericArguments(ITypeSymbol symbol)
+        => symbol is INamedTypeSymbol { IsGenericType: true, IsUnboundGenericType: false } namedType
+            ? [.. namedType.TypeArguments.Select(ToTypeRef)]
+            : [];
+
+    private static TypeNullability GetNullability(ITypeSymbol symbol)
+    {
+        if (symbol is INamedTypeSymbol nullableType &&
+            nullableType.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
+            return TypeNullability.NullableValue;
+        if (!symbol.IsReferenceType)
+            return TypeNullability.NonNullable;
+        return symbol.NullableAnnotation switch
+        {
+            NullableAnnotation.Annotated => TypeNullability.NullableReference,
+            NullableAnnotation.NotAnnotated => TypeNullability.NonNullable,
+            _ => TypeNullability.NonNullable
+        };
+    }
+
+    private static TypeRef ApplySyntaxNullability(TypeRef reference, TypeSyntax syntax)
+    {
+        bool explicitlyNullable = syntax is NullableTypeSyntax;
+        TypeNullability nullability = reference.Nullability;
+        if (reference.Nullability != TypeNullability.NullableValue)
+            nullability = explicitlyNullable
+                ? TypeNullability.NullableReference
+                : TypeNullability.NonNullable;
+
+        TypeSyntax unwrappedSyntax = syntax is NullableTypeSyntax nullableSyntax
+            ? nullableSyntax.ElementType
+            : syntax;
+        TypeSyntax[] argumentSyntaxes = GetTypeArgumentSyntaxes(unwrappedSyntax).ToArray();
+        ImmutableArray<TypeRef> arguments = reference.GenericArguments.IsDefault
+            ? []
+            : reference.GenericArguments;
+        if (argumentSyntaxes.Length == arguments.Length)
+        {
+            arguments =
+            [
+                .. arguments.Select((argument, index) =>
+                    ApplySyntaxNullability(argument, argumentSyntaxes[index]))
+            ];
+        }
+
+        return reference with { Nullability = nullability, GenericArguments = arguments };
+    }
+
+    private static IEnumerable<TypeSyntax> GetTypeArgumentSyntaxes(TypeSyntax syntax)
+        => syntax switch
+        {
+            GenericNameSyntax genericName => genericName.TypeArgumentList.Arguments,
+            QualifiedNameSyntax qualifiedName => GetTypeArgumentSyntaxes(qualifiedName.Right),
+            AliasQualifiedNameSyntax aliasQualifiedName =>
+                GetTypeArgumentSyntaxes(aliasQualifiedName.Name),
+            _ => []
+        };
 
     private static string GetMetadataTypeName(INamedTypeSymbol type)
     {

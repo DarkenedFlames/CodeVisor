@@ -16,6 +16,7 @@ public partial class MainWindow : Window
 {
     private bool _allowClose;
     private TextBox? _activeInlineRenameEditor;
+    public object PendingConnection { get; } = new();
 
     public MainWindow()
     {
@@ -52,60 +53,6 @@ public partial class MainWindow : Window
     {
         if (DataContext is ProjectViewModel { Canvas: { } canvas })
         {
-            DeclareVariableMenuItem.Items.Clear();
-            foreach (string typeName in ((ProjectViewModel)DataContext).ValueTypeNames)
-            {
-                DeclareVariableMenuItem.Items.Add(new MenuItem
-                {
-                    Header = $"Declare {typeName}",
-                    Command = canvas.AddVariableNodeCommand,
-                    CommandParameter = typeName
-                });
-            }
-
-            CreateListMenuItem.Items.Clear();
-            foreach (string elementTypeName in ((ProjectViewModel)DataContext).CollectionElementTypeNames)
-            {
-                CreateListMenuItem.Items.Add(new MenuItem
-                {
-                    Header = $"List<{elementTypeName}>",
-                    Command = canvas.AddListNodeCommand,
-                    CommandParameter = elementTypeName
-                });
-            }
-
-            CreateArrayMenuItem.Items.Clear();
-            foreach (string elementTypeName in ((ProjectViewModel)DataContext).CollectionElementTypeNames)
-            {
-                CreateArrayMenuItem.Items.Add(new MenuItem
-                {
-                    Header = $"{elementTypeName}[]",
-                    Command = canvas.AddArrayNodeCommand,
-                    CommandParameter = elementTypeName
-                });
-            }
-
-            CastMenuItem.Items.Clear();
-            TypeReferenceMenuItem.Items.Clear();
-            foreach (string typeName in ((ProjectViewModel)DataContext).ValueTypeNames)
-            {
-                CastMenuItem.Items.Add(new MenuItem
-                {
-                    Header = $"Cast to {typeName}",
-                    Command = canvas.AddCastNodeCommand,
-                    CommandParameter = typeName
-                });
-            }
-            foreach (string typeName in ((ProjectViewModel)DataContext).TypeReferenceNames)
-            {
-                TypeReferenceMenuItem.Items.Add(new MenuItem
-                {
-                    Header = $"Reference {typeName}",
-                    Command = canvas.AddTypeReferenceNodeCommand,
-                    CommandParameter = typeName
-                });
-            }
-
             canvas.SetNodeCreationLocation(Editor.MouseLocation);
             NodeViewModel? node = Editor.ItemContainers
                 .Where(container => new Rect(container.Location, container.ActualSize)

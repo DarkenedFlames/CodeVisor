@@ -63,7 +63,14 @@ public static class RoslynSemanticValidator
                 ? Validation.DiagnosticSeverity.Error
                 : Validation.DiagnosticSeverity.Warning;
 
-            results.Add(new GraphDiagnostic(nodeId, null, severity, diag.Id, diag.GetMessage()));
+            results.Add(new GraphDiagnostic(
+                nodeId,
+                null,
+                severity,
+                diag.Id,
+                diag.GetMessage(),
+                Validation.GraphDiagnosticCategory.Compilation,
+                Validation.GraphDiagnosticImpact.NonBlocking));
         }
 
         return results;

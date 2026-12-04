@@ -18,11 +18,11 @@ public partial class MethodCanvasViewModel : ObservableObject
     private readonly IList<TypeDefinition> _projectTypes;
     private readonly ProjectTypeResolver _projectTypeResolver;
     private readonly MethodWorkspaceState _workspaceState;
+    private bool _isUpdatingNodePositions;
     public ObservableCollection<NodeViewModel> Nodes { get; } = [];
     public ObservableCollection<EdgeViewModel> Edges { get; } = [];
     public ObservableCollection<GraphDiagnostic> Diagnostics { get; } = [];
     public ObservableCollection<GeneratedPreviewLine> PreviewLines { get; } = [];
-    public object PendingConnection { get; } = new();
     public Point NodeCreationLocation { get; private set; } = new(400, 200);
     public event Action? ModelChanged;
     public event Action? WorkspaceChanged;
@@ -32,9 +32,6 @@ public partial class MethodCanvasViewModel : ObservableObject
 
     [ObservableProperty]
     public partial string StatusMessage { get; set; } = string.Empty;
-
-    [ObservableProperty]
-    public partial string SelectedNodeTypeName { get; set; } = "int";
 
     [ObservableProperty]
     public partial string DiagnosticSummary { get; set; } = "No diagnostics";
@@ -71,14 +68,16 @@ public partial class MethodCanvasViewModel : ObservableObject
             _workspaceState.ViewportLocation.X,
             _workspaceState.ViewportLocation.Y);
         ViewportZoom = _workspaceState.ViewportZoom;
-        RebuildFromModel();
-        RunValidationPipeline();
+        RefreshAndValidate(rebuildNodes: true);
     }
 
     private void OnNodePropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
     {
         if (args.PropertyName != nameof(NodeViewModel.Location) ||
             sender is not NodeViewModel node)
+            return;
+
+        if (_isUpdatingNodePositions)
             return;
 
         _workspaceState.NodePositions[node.Model.Id] = new(
@@ -110,59 +109,97 @@ public partial class MethodCanvasViewModel : ObservableObject
         Edges.Clear();
 
         foreach (GraphNode node in _graph.Nodes)
-        {
-            NodeViewModel nodeViewModel = new(
-                node,
-                DeleteNodeCommand,
-                UpdateLiteralValue,
-                UpdateNodeSetting,
-                AddCollectionItem,
-                RemoveCollectionItem,
-                SelectNodeSymbol,
-                InferOutputType,
-                GetNodeLocation(node));
-            nodeViewModel.PropertyChanged += OnNodePropertyChanged;
-            Nodes.Add(nodeViewModel);
-        }
+            Nodes.Add(CreateNodeViewModel(node));
 
-        bool adoptedSymbol = false;
-        foreach (NodeViewModel node in Nodes)
-        {
-            node.SetSymbolOptions(GetNodeSymbolOptions(node.Model));
-            node.SetTypeOptions(GetSelectableTypeNames());
-            adoptedSymbol |= AdoptResolvedSymbolIdentity(node);
-        }
-        if (adoptedSymbol)
-            foreach (NodeViewModel node in Nodes)
-                node.SetSymbolOptions(GetNodeSymbolOptions(node.Model));
-
-        var portLookup = Nodes
-            .SelectMany(n => n.Inputs.Concat(n.Outputs))
-            .ToDictionary(p => p.Model.Id);
-
-        foreach (GraphEdge edge in _graph.Edges)
-        {
-            if (portLookup.TryGetValue(edge.SourcePortId, out var src) &&
-                portLookup.TryGetValue(edge.TargetPortId, out var dst))
-            {
-                Edges.Add(new EdgeViewModel(edge.Id, src, dst));
-                src.IsConnected = dst.IsConnected = true;
-            }
-        }
+        RefreshNodeOptions(includeTypeOptions: true);
+        RebuildEdgesFromModel();
     }
 
-    public void RefreshSymbolOptions()
+    private NodeViewModel CreateNodeViewModel(GraphNode node)
+    {
+        NodeViewModel nodeViewModel = new(
+            node,
+            DeleteNodeCommand,
+            UpdateLiteralValue,
+            UpdateNodeSetting,
+            AddCollectionItem,
+            RemoveCollectionItem,
+            SelectNodeSymbol,
+            InferOutputType,
+            GetNodeLocation(node));
+        nodeViewModel.PropertyChanged += OnNodePropertyChanged;
+        return nodeViewModel;
+    }
+
+    private void RefreshNodeOptions(bool includeTypeOptions)
     {
         bool adoptedSymbol = false;
         foreach (NodeViewModel node in Nodes)
         {
             node.SetSymbolOptions(GetNodeSymbolOptions(node.Model));
+            if (includeTypeOptions)
+                node.SetTypeOptions(GetSelectableTypeNames());
             adoptedSymbol |= AdoptResolvedSymbolIdentity(node);
         }
         if (adoptedSymbol)
             foreach (NodeViewModel node in Nodes)
                 node.SetSymbolOptions(GetNodeSymbolOptions(node.Model));
     }
+
+    private void InitializeNodeOptions(NodeViewModel node)
+    {
+        node.SetSymbolOptions(GetNodeSymbolOptions(node.Model));
+        node.SetTypeOptions(GetSelectableTypeNames());
+        if (AdoptResolvedSymbolIdentity(node))
+            RefreshSymbolOptions();
+    }
+
+    private void ReplaceNodeViewModel(NodeViewModel node)
+    {
+        int index = Nodes.IndexOf(node);
+        if (index < 0)
+            throw new InvalidOperationException(
+                $"Node ViewModel for graph node '{node.Model.Id}' is not on the canvas.");
+
+        node.PropertyChanged -= OnNodePropertyChanged;
+        NodeViewModel replacement = CreateNodeViewModel(node.Model);
+        Nodes[index] = replacement;
+        InitializeNodeOptions(replacement);
+        RebuildEdgesFromModel();
+    }
+
+    private void RebuildEdgesFromModel()
+    {
+        IEnumerable<PortViewModel> ports = Nodes.SelectMany(node => node.Inputs.Concat(node.Outputs));
+        foreach (PortViewModel port in ports)
+            port.IsConnected = false;
+        Edges.Clear();
+
+        Dictionary<Guid, PortViewModel> portLookup = ports.ToDictionary(port => port.Model.Id);
+        foreach (GraphEdge edge in _graph.Edges)
+        {
+            if (portLookup.TryGetValue(edge.SourcePortId, out PortViewModel? source) &&
+                portLookup.TryGetValue(edge.TargetPortId, out PortViewModel? target))
+            {
+                Edges.Add(new EdgeViewModel(edge.Id, source, target));
+                source.IsConnected = target.IsConnected = true;
+            }
+        }
+    }
+
+    private void RefreshAndValidate(bool rebuildNodes, bool rebuildEdges = false)
+    {
+        if (rebuildNodes)
+            RebuildFromModel();
+        else if (rebuildEdges)
+            RebuildEdgesFromModel();
+        foreach (NodeViewModel node in Nodes)
+            node.NotifyTitleChanged();
+        RunValidationPipeline();
+    }
+
+    public void RefreshSymbolOptions()
+        => RefreshNodeOptions(includeTypeOptions: false);
 
     private bool AdoptResolvedSymbolIdentity(NodeViewModel node)
     {
@@ -208,16 +245,31 @@ public partial class MethodCanvasViewModel : ObservableObject
             return;
         }
 
-        if (_graph.TryConnect(source.Model.Id, target.Model.Id, out _))
+        if (_graph.TryConnect(
+                source.Model.Id,
+                target.Model.Id,
+                out _,
+                out ConnectionFailureReason failureReason))
         {
             NotifyModelChanged();
-            RebuildFromModel();
-            RunValidationPipeline();
+            RefreshAndValidate(rebuildNodes: false, rebuildEdges: true);
             StatusMessage = "Connection created.";
         }
         else
         {
-            StatusMessage = "Those ports cannot be connected.";
+            StatusMessage = failureReason switch
+            {
+                ConnectionFailureReason.SamePort => "A port cannot connect to itself.",
+                ConnectionFailureReason.MissingPort => "A connection port no longer exists.",
+                ConnectionFailureReason.DirectionMismatch => "Connect an output port to an input port.",
+                ConnectionFailureReason.CategoryMismatch =>
+                    "Connect ports of the same kind: data or execution.",
+                ConnectionFailureReason.SameNode => "Ports on the same node cannot be connected.",
+                ConnectionFailureReason.DuplicateConnection => "Those ports are already connected.",
+                ConnectionFailureReason.WouldCreateCycle =>
+                    "That connection would create a cycle in the graph.",
+                _ => "Those ports cannot be connected."
+            };
         }
     }
 
@@ -232,10 +284,16 @@ public partial class MethodCanvasViewModel : ObservableObject
 
         if (!_graph.DeleteNode(nodeVm.Model.Id))
             return;
+
+        NodeViewModel? currentNode = Nodes.FirstOrDefault(node => node.Model.Id == nodeVm.Model.Id);
+        if (currentNode is not null)
+        {
+            currentNode.PropertyChanged -= OnNodePropertyChanged;
+            Nodes.Remove(currentNode);
+        }
         _workspaceState.NodePositions.Remove(nodeVm.Model.Id);
         NotifyModelChanged();
-        RebuildFromModel();
-        RunValidationPipeline();
+        RefreshAndValidate(rebuildNodes: false, rebuildEdges: true);
         NotifyWorkspaceChanged();
         StatusMessage = "Node deleted.";
     }
@@ -247,8 +305,7 @@ public partial class MethodCanvasViewModel : ObservableObject
             return;
 
         NotifyModelChanged();
-        RebuildFromModel();
-        RunValidationPipeline();
+        RefreshAndValidate(rebuildNodes: false, rebuildEdges: true);
         StatusMessage = "Connection deleted.";
     }
 
@@ -257,11 +314,24 @@ public partial class MethodCanvasViewModel : ObservableObject
     {
         IReadOnlyDictionary<Guid, (float X, float Y)> layout =
             _graph.CalculateSpineLayout();
-        _workspaceState.NodePositions.Clear();
-        foreach ((Guid nodeId, (float x, float y)) in layout)
-            _workspaceState.NodePositions[nodeId] = new(x, y);
-        RebuildFromModel();
-        RunValidationPipeline();
+
+        _isUpdatingNodePositions = true;
+        try
+        {
+            _workspaceState.NodePositions.Clear();
+            foreach ((Guid nodeId, (float x, float y)) in layout)
+            {
+                _workspaceState.NodePositions[nodeId] = new(x, y);
+                NodeViewModel? node = Nodes.FirstOrDefault(candidate => candidate.Model.Id == nodeId);
+                if (node is not null)
+                    node.Location = new Point(x, y);
+            }
+        }
+        finally
+        {
+            _isUpdatingNodePositions = false;
+        }
+
         NotifyWorkspaceChanged();
         StatusMessage = "Nodes arranged.";
     }
@@ -494,7 +564,7 @@ public partial class MethodCanvasViewModel : ObservableObject
 
     private bool TryGetSelectedNodeType(out TypeRef type, string? requestedTypeName = null)
     {
-        string name = (requestedTypeName ?? SelectedNodeTypeName).Trim();
+        string name = (requestedTypeName ?? "int").Trim();
         if (string.IsNullOrWhiteSpace(name) || name == "void" ||
             SyntaxFactory.ParseTypeName(name).ContainsDiagnostics)
         {
@@ -524,9 +594,9 @@ public partial class MethodCanvasViewModel : ObservableObject
                 node.Model.Id,
                 collection.CollectionItemCount + 1))
             return;
+        ReplaceNodeViewModel(node);
         NotifyModelChanged();
-        RebuildFromModel();
-        RunValidationPipeline();
+        RefreshAndValidate(rebuildNodes: false);
         StatusMessage = "List item input added.";
     }
 
@@ -540,9 +610,9 @@ public partial class MethodCanvasViewModel : ObservableObject
                 node.Model.Id,
                 collection.CollectionItemCount - 1))
             return;
+        ReplaceNodeViewModel(node);
         NotifyModelChanged();
-        RebuildFromModel();
-        RunValidationPipeline();
+        RefreshAndValidate(rebuildNodes: false);
         StatusMessage = "Last list item input removed.";
     }
 
@@ -582,15 +652,18 @@ public partial class MethodCanvasViewModel : ObservableObject
 
             NodePort? newExecInput = newNode.Ports.FirstOrDefault(port =>
                 port.IsExecution && port.IsInputPort);
+            bool edgesChanged = false;
             if (previousNode?.Payload is IExecutionContinuationPayload { ContinuationExecOut: { } outputKey } &&
                 newExecInput is not null)
             {
                 NodePort previousExecOutput = previousNode.GetPort(outputKey);
-                _graph.TryConnect(previousExecOutput.Id, newExecInput.Id, out _);
+                edgesChanged = _graph.TryConnect(previousExecOutput.Id, newExecInput.Id, out _);
             }
 
-            RebuildFromModel();
-            RunValidationPipeline();
+            NodeViewModel newNodeViewModel = CreateNodeViewModel(newNode);
+            Nodes.Add(newNodeViewModel);
+            InitializeNodeOptions(newNodeViewModel);
+            RefreshAndValidate(rebuildNodes: false, rebuildEdges: edgesChanged);
             NotifyModelChanged();
             NotifyWorkspaceChanged();
             StatusMessage = $"{newNode.Payload.Title} node added.";
@@ -708,7 +781,7 @@ public partial class MethodCanvasViewModel : ObservableObject
         }
 
         node.NotifyPayloadChanged();
-        RunValidationPipeline();
+        RefreshAndValidate(rebuildNodes: false);
         NotifyModelChanged();
         StatusMessage = $"Literal set to {rawLiteral}.";
     }
@@ -739,10 +812,16 @@ public partial class MethodCanvasViewModel : ObservableObject
                 return false;
             }
 
-            node.NotifyPayloadChanged();
             if (previousPayload.ArgumentCount != argumentCount)
-                RebuildFromModel();
-            RunValidationPipeline();
+            {
+                ReplaceNodeViewModel(node);
+                RefreshAndValidate(rebuildNodes: false);
+            }
+            else
+            {
+                node.NotifyPayloadChanged();
+                RefreshAndValidate(rebuildNodes: false);
+            }
             NotifyModelChanged();
             StatusMessage = $"{argumentCount}-argument method '{normalizedName}' selected.";
             return true;
@@ -777,7 +856,7 @@ public partial class MethodCanvasViewModel : ObservableObject
 
         node.NotifyPayloadChanged();
         RefreshSymbolOptions();
-        RunValidationPipeline();
+        RefreshAndValidate(rebuildNodes: false);
         NotifyModelChanged();
         StatusMessage = $"{node.SettingLabel} updated to {normalizedValue}.";
         return true;
@@ -788,6 +867,7 @@ public partial class MethodCanvasViewModel : ObservableObject
         switch (node.Model.Payload)
         {
             case InvokeMethodPayload invoke:
+                bool changesArgumentPorts = invoke.ArgumentCount != option.ArgumentCount;
                 _graph.TrySetInvokeMethodSignature(
                     node.Model.Id,
                     option.Name,
@@ -807,8 +887,11 @@ public partial class MethodCanvasViewModel : ObservableObject
                     MethodSymbolKey = option.SymbolKey,
                     ReturnType = option.ReturnType
                 });
-                RebuildFromModel();
-                RunValidationPipeline();
+                if (changesArgumentPorts)
+                    ReplaceNodeViewModel(node);
+                else
+                    node.NotifyPayloadChanged();
+                RefreshAndValidate(rebuildNodes: false);
                 NotifyModelChanged();
                 StatusMessage = $"Method '{option.DisplayName}' selected.";
                 break;
@@ -821,7 +904,7 @@ public partial class MethodCanvasViewModel : ObservableObject
                     MemberType = option.ReturnType
                 });
                 node.NotifyPayloadChanged();
-                RunValidationPipeline();
+                RefreshAndValidate(rebuildNodes: false);
                 NotifyModelChanged();
                 StatusMessage = $"Member '{option.DisplayName}' selected.";
                 break;
@@ -833,7 +916,7 @@ public partial class MethodCanvasViewModel : ObservableObject
                     MemberSymbolKey = option.SymbolKey
                 });
                 node.NotifyPayloadChanged();
-                RunValidationPipeline();
+                RefreshAndValidate(rebuildNodes: false);
                 NotifyModelChanged();
                 StatusMessage = $"Member '{option.DisplayName}' selected.";
                 break;
@@ -927,7 +1010,7 @@ public partial class MethodCanvasViewModel : ObservableObject
                     if (!methods || method.IsStatic != isStatic ||
                         !IsAccessible(method.Access, current, projectType))
                         continue;
-                    string parameters = string.Join(", ", method.Parameters.Select(parameter => parameter.Type.Name));
+                    string parameters = string.Join(", ", method.Parameters.Select(parameter => parameter.Type.ToString()));
                     options.Add(new NodeSymbolOption(
                         method.Name,
                         $"{method.Name}({parameters}) : {method.ReturnType}",
@@ -1057,13 +1140,13 @@ public partial class MethodCanvasViewModel : ObservableObject
                 if (parameter is not null)
                     return parameter.Type;
 
-                IDeclaredVariablePayload? declaration = _graph.Nodes
-                    .Select(candidate => candidate.Payload)
-                    .OfType<IDeclaredVariablePayload>()
-                    .FirstOrDefault(candidate => candidate.VariableId == resolvedId);
-                return declaration switch
+                GraphNode? declarationNode = _graph.Nodes.FirstOrDefault(candidate =>
+                    candidate.Payload is IDeclaredVariablePayload declaration &&
+                    declaration.VariableId == resolvedId);
+                return declarationNode?.Payload switch
                 {
-                    DeclareVariablePayload variable => variable.Type,
+                    DeclareVariablePayload variable =>
+                        ResolveTypeReferenceInput(declarationNode, DeclareVariablePayload.TypeInput, variable.Type),
                     ForEachLoopPayload loop => loop.ElementType,
                     ForLoopPayload => TypeRef.Int,
                     _ => null
@@ -1105,12 +1188,15 @@ public partial class MethodCanvasViewModel : ObservableObject
                 TypeReferencePayload typeReference => typeReference.Type,
                 LiteralPayload literal => literal.Type,
                 ConstructObjectPayload construct => construct.TargetType,
-                DeclareVariablePayload declaration => declaration.Type,
+                DeclareVariablePayload declaration =>
+                    ResolveTypeReferenceInput(node, DeclareVariablePayload.TypeInput, declaration.Type),
                 ForEachLoopPayload loop => loop.ElementType,
-                CastPayload cast => cast.TargetType,
+                CastPayload cast => ResolveTypeReferenceInput(node, CastPayload.TypeInput, cast.TargetType),
                 IsPayload => TypeRef.Bool,
-                ListLiteralPayload list => new TypeRef($"List<{list.ElementType}>"),
-                ArrayLiteralPayload array => new TypeRef($"{array.ElementType}[]"),
+                ListLiteralPayload list => GetListType(
+                    ResolveTypeReferenceInput(node, ListLiteralPayload.TypeInput, list.ElementType)),
+                ArrayLiteralPayload array => GetArrayType(
+                    ResolveTypeReferenceInput(node, ArrayLiteralPayload.TypeInput, array.ElementType)),
                 _ => null
             };
         }
@@ -1119,6 +1205,17 @@ public partial class MethodCanvasViewModel : ObservableObject
             visiting.Remove(node.Id);
         }
     }
+
+    private TypeRef ResolveTypeReferenceInput(GraphNode node, PortKey key, TypeRef fallback)
+        => _graph.FindSourceNode(node, key)?.Payload is TypeReferencePayload typeReference
+            ? typeReference.Type
+            : fallback;
+
+    private static TypeRef GetListType(TypeRef elementType)
+        => TypeRef.Constructed($"List<{elementType}>", elementType);
+
+    private static TypeRef GetArrayType(TypeRef elementType)
+        => new($"{elementType}[]");
 
     private TypeRef? GetCollectionElementType(TypeRef? collectionType)
     {
@@ -1138,6 +1235,10 @@ public partial class MethodCanvasViewModel : ObservableObject
         string[] arguments = SplitGenericArguments(type.Name[(genericStart + 1)..^1]);
         int elementIndex = genericName is "Dictionary" or "IDictionary" or
             "IReadOnlyDictionary" ? 1 : 0;
+        if (!type.GenericArguments.IsDefaultOrEmpty &&
+            type.GenericArguments.Length > elementIndex)
+            return type.GenericArguments[elementIndex];
+
         return arguments.Length > elementIndex
             ? new TypeRef(arguments[elementIndex].Trim())
             : null;
@@ -1269,7 +1370,35 @@ public partial class MethodCanvasViewModel : ObservableObject
         if (type == typeof(int)) return "int";
         if (type == typeof(string)) return "string";
         if (type == typeof(float)) return "float";
-        return type.FullName?.Replace('+', '.') ?? type.Name;
+        if (type.IsArray)
+        {
+            Type elementType = type.GetElementType()
+                ?? throw new InvalidOperationException($"Array type '{type}' has no element type.");
+            return $"{GetDisplayTypeName(elementType)}[{new string(',', type.GetArrayRank() - 1)}]";
+        }
+
+        if (!type.IsGenericType)
+            return type.FullName?.Replace('+', '.') ?? type.Name;
+
+        string genericName = type.GetGenericTypeDefinition().FullName
+            ?.Replace('+', '.') ?? type.Name;
+        StringBuilder displayName = new(genericName.Length);
+        for (int index = 0; index < genericName.Length; index++)
+        {
+            if (genericName[index] != '`')
+            {
+                displayName.Append(genericName[index]);
+                continue;
+            }
+
+            while (index + 1 < genericName.Length && char.IsDigit(genericName[index + 1]))
+                index++;
+        }
+
+        string arguments = string.Join(
+            ", ",
+            type.GetGenericArguments().Select(GetDisplayTypeName));
+        return $"{displayName}<{arguments}>";
     }
 
     private IEnumerable<string> GetSelectableTypeNames()
@@ -1294,6 +1423,14 @@ public partial class MethodCanvasViewModel : ObservableObject
         }
         foreach (string genericType in RoslynSemanticValidator.GetGenericTypeNames(elementTypes))
             names.Add(genericType);
+        HashSet<string> staticTypeNames = RoslynSemanticValidator
+            .GetImportedTypeNames(includeStaticTypes: true)
+            .Except(RoslynSemanticValidator.GetImportedTypeNames(), StringComparer.Ordinal)
+            .ToHashSet(StringComparer.Ordinal);
+        foreach (string typeName in names
+                     .Where(name => !staticTypeNames.Contains(name) && !name.EndsWith('?'))
+                     .ToArray())
+            names.Add($"{typeName}?");
         return names.OrderBy(name => name, StringComparer.Ordinal);
     }
 
@@ -1302,6 +1439,7 @@ public partial class MethodCanvasViewModel : ObservableObject
         foreach (var node in Nodes)
         {
             node.RefreshPortVisuals();
+            node.GeneratedCode = string.Empty;
             node.HasError = false;
             node.HasWarning = false;
             node.DiagnosticMessage = null;
@@ -1319,11 +1457,32 @@ public partial class MethodCanvasViewModel : ObservableObject
                 .Validate(_graph));
         diagnostics.AddRange(new ProjectSymbolIdentityRule(_projectTypes).Validate(_graph));
 
-        if (diagnostics.All(diagnostic => diagnostic.Code != "GRAPH002"))
+        if (diagnostics.All(diagnostic =>
+                diagnostic.Impact != GraphDiagnosticImpact.BlocksCodeGeneration))
         {
             GeneratedCodeResult generated = _ownerType.Generate();
             GeneratedCSharpPreview = generated.SourceCode;
-            diagnostics.AddRange(RoslynSemanticValidator.Validate([(generated.SourceCode, generated.NodeSpans)]));
+            Dictionary<Guid, Microsoft.CodeAnalysis.Text.TextSpan> nodeSpans = generated.NodeSpans
+                .GroupBy(span => span.NodeId)
+                .ToDictionary(
+                    group => group.Key,
+                    group => group.OrderBy(span => span.Span.Length).First().Span);
+            foreach (NodeViewModel node in Nodes)
+            {
+                if (nodeSpans.TryGetValue(node.Model.Id, out var span))
+                    node.GeneratedCode = generated.SourceCode
+                        .Substring(span.Start, span.Length)
+                        .Trim();
+            }
+            IEnumerable<(string SourceCode, List<(Microsoft.CodeAnalysis.Text.TextSpan Span, Guid NodeId)> Spans)>
+                projectSources = _projectTypes.Select(type =>
+                {
+                    if (type.Id == _ownerType.Id)
+                        return (generated.SourceCode, generated.NodeSpans);
+                    GeneratedCodeResult projectType = type.Generate();
+                    return (projectType.SourceCode, projectType.NodeSpans);
+                });
+            diagnostics.AddRange(RoslynSemanticValidator.Validate(projectSources));
         }
         else
         {
@@ -1331,20 +1490,8 @@ public partial class MethodCanvasViewModel : ObservableObject
         }
 
         PreviewLines.Clear();
-        foreach (string line in GeneratedCSharpPreview.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-        {
-            string color = line.TrimStart().StartsWith("//", StringComparison.Ordinal)
-                ? "#6A9955"
-                : line.Contains('"')
-                    ? "#CE9178"
-                    : line.Contains(" public ", StringComparison.Ordinal) ||
-                      line.Contains(" private ", StringComparison.Ordinal) ||
-                      line.Contains(" namespace ", StringComparison.Ordinal) ||
-                      line.TrimStart().StartsWith("using ", StringComparison.Ordinal)
-                        ? "#569CD6"
-                        : "#D4D4D4";
-            PreviewLines.Add(new GeneratedPreviewLine(line, color));
-        }
+        foreach (GeneratedPreviewLine line in GeneratedPreviewSyntaxClassifier.Classify(GeneratedCSharpPreview))
+            PreviewLines.Add(line);
 
         Diagnostics.Clear();
         foreach (GraphDiagnostic diagnostic in diagnostics)
@@ -1399,16 +1546,19 @@ public partial class ProjectViewModel : ObservableObject
     public ObservableCollection<TypeDefinition> Types { get; }
     public ObservableCollection<string> AssemblyReferences { get; } = [];
     public ObservableCollection<MemberDefinition> Members { get; } = [];
+    public ObservableCollection<EnumValueDefinition> EnumValues { get; } = [];
     public ObservableCollection<MethodGraph> Methods { get; } = [];
     public ObservableCollection<ParameterDefinition> Parameters { get; } = [];
     public ObservableCollection<string> ValueTypeNames { get; } = ["int", "float", "bool", "string"];
     public ObservableCollection<string> TypeReferenceNames { get; } = ["int", "float", "bool", "string"];
-    public ObservableCollection<string> CollectionElementTypeNames { get; } = ["int", "float", "bool", "string"];
     public ObservableCollection<string> MethodReturnTypeNames { get; } = ["void", "int", "float", "bool", "string"];
     public IReadOnlyList<AccessModifier> AccessModifierNames { get; } =
         [AccessModifier.Public, AccessModifier.Private, AccessModifier.Protected, AccessModifier.Internal];
     public IReadOnlyList<MemberKind> MemberKindNames { get; } =
         [MemberKind.Field, MemberKind.AutoProperty];
+    public IReadOnlyList<TypeDeclarationKind> TypeDeclarationKindNames { get; } =
+        [TypeDeclarationKind.Class, TypeDeclarationKind.Struct,
+            TypeDeclarationKind.Interface, TypeDeclarationKind.Enum];
 
     [ObservableProperty]
     public partial string ProjectName { get; set; } = string.Empty;
@@ -1421,6 +1571,9 @@ public partial class ProjectViewModel : ObservableObject
 
     [ObservableProperty]
     public partial MemberDefinition? SelectedMember { get; set; }
+
+    [ObservableProperty]
+    public partial EnumValueDefinition? SelectedEnumValue { get; set; }
 
     [ObservableProperty]
     public partial MethodGraph? SelectedMethod { get; set; }
@@ -1436,6 +1589,16 @@ public partial class ProjectViewModel : ObservableObject
 
     [ObservableProperty]
     public partial string SelectedTypeBaseName { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial TypeDeclarationKind SelectedTypeDeclarationKind { get; set; } =
+        TypeDeclarationKind.Class;
+
+    [ObservableProperty]
+    public partial string SelectedTypeInterfaces { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string SelectedEnumValueName { get; set; } = string.Empty;
 
     [ObservableProperty]
     public partial string SelectedMemberName { get; set; } = string.Empty;
@@ -1556,8 +1719,10 @@ public partial class ProjectViewModel : ObservableObject
     partial void OnSelectedTypeChanged(TypeDefinition? value)
     {
         Members.Clear();
+        EnumValues.Clear();
         Methods.Clear();
         SelectedMember = null;
+        SelectedEnumValue = null;
         SelectedMethod = null;
 
         if (value is null)
@@ -1566,10 +1731,12 @@ public partial class ProjectViewModel : ObservableObject
             SelectedTypeName = string.Empty;
             SelectedTypeNamespace = string.Empty;
             SelectedTypeBaseName = string.Empty;
+            SelectedTypeInterfaces = string.Empty;
+            SelectedTypeDeclarationKind = TypeDeclarationKind.Class;
             return;
         }
 
-        if (value.Methods.Count == 0)
+        if (value.DeclarationKind == TypeDeclarationKind.Class && value.Methods.Count == 0)
         {
             value.AddMethod(MethodGraph.Create("Execute", TypeRef.Void));
             MarkDirty();
@@ -1577,22 +1744,32 @@ public partial class ProjectViewModel : ObservableObject
 
         SelectedTypeName = value.Name;
         SelectedTypeNamespace = value.Namespace;
-        SelectedTypeBaseName = value.BaseType?.Name ?? string.Empty;
+        SelectedTypeBaseName = value.BaseType?.ToString() ?? string.Empty;
+        SelectedTypeDeclarationKind = value.DeclarationKind;
+        SelectedTypeInterfaces = string.Join(
+            Environment.NewLine,
+            value.Interfaces.Select(@interface => @interface.ToString()));
 
         foreach (MemberDefinition member in value.Members)
             Members.Add(member);
+        foreach (EnumValueDefinition enumValue in value.EnumValues)
+            EnumValues.Add(enumValue);
         foreach (MethodGraph method in value.Methods)
             Methods.Add(method);
 
         SelectedMember = Members.FirstOrDefault();
+        SelectedEnumValue = EnumValues.FirstOrDefault();
         SelectedMethod = Methods.FirstOrDefault();
         RefreshTypeNames();
     }
 
+    partial void OnSelectedEnumValueChanged(EnumValueDefinition? value)
+        => SelectedEnumValueName = value?.Name ?? string.Empty;
+
     partial void OnSelectedMemberChanged(MemberDefinition? value)
     {
         SelectedMemberName = value?.Name ?? string.Empty;
-        SelectedMemberTypeName = value?.Type.Name ?? "int";
+        SelectedMemberTypeName = value?.Type.ToString() ?? "int";
         SelectedMemberKind = value?.Kind ?? MemberKind.Field;
         SelectedMemberAccess = value?.Access ?? AccessModifier.Public;
         SelectedMemberIsStatic = value?.IsStatic ?? false;
@@ -1605,7 +1782,7 @@ public partial class ProjectViewModel : ObservableObject
         Parameters.Clear();
         SelectedParameter = null;
         SelectedMethodName = value?.Name ?? string.Empty;
-        SelectedMethodReturnTypeName = value?.ReturnType.Name ?? "void";
+        SelectedMethodReturnTypeName = value?.ReturnType.ToString() ?? "void";
         SelectedMethodAccess = value?.Access ?? AccessModifier.Public;
         SelectedMethodIsStatic = value?.IsStatic ?? false;
         SelectedMethodIsConstructor = value?.IsConstructor ?? false;
@@ -1636,7 +1813,7 @@ public partial class ProjectViewModel : ObservableObject
     partial void OnSelectedParameterChanged(ParameterDefinition? value)
     {
         SelectedParameterName = value?.Name ?? string.Empty;
-        SelectedParameterTypeName = value?.Type.Name ?? "int";
+        SelectedParameterTypeName = value?.Type.ToString() ?? "int";
         NotifyParameterOrderCommands();
     }
 
@@ -1669,14 +1846,17 @@ public partial class ProjectViewModel : ObservableObject
 
         TypeDefinition type = SelectedType;
         MemberDefinition? selectedMember = SelectedMember;
+        EnumValueDefinition? selectedEnumValue = SelectedEnumValue;
         MethodGraph? selectedMethod = SelectedMethod;
         ParameterDefinition? selectedParameter = SelectedParameter;
         string name = SelectedTypeName.Trim();
         string namespaceName = SelectedTypeNamespace.Trim();
         string baseName = SelectedTypeBaseName.Trim();
+        string[] interfaceNames = SelectedTypeInterfaces
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (!SyntaxFacts.IsValidIdentifier(name))
         {
-            StatusMessage = $"'{name}' is not a valid C# class name.";
+            StatusMessage = $"'{name}' is not a valid C# type name.";
             return;
         }
 
@@ -1693,19 +1873,64 @@ public partial class ProjectViewModel : ObservableObject
             StatusMessage = $"'{baseName}' is not a valid base type.";
             return;
         }
+        if (interfaceNames.Any(interfaceName =>
+                SyntaxFactory.ParseTypeName(interfaceName).ContainsDiagnostics) ||
+            interfaceNames.Distinct(StringComparer.Ordinal).Count() != interfaceNames.Length)
+        {
+            StatusMessage = "Enter valid, unique interface types, one per line.";
+            return;
+        }
+
+        if ((SelectedTypeDeclarationKind is TypeDeclarationKind.Struct or TypeDeclarationKind.Interface or
+                TypeDeclarationKind.Enum) && !string.IsNullOrEmpty(baseName))
+        {
+            StatusMessage = $"{SelectedTypeDeclarationKind} declarations cannot have a base class.";
+            return;
+        }
+        if (SelectedTypeDeclarationKind == TypeDeclarationKind.Enum &&
+            (interfaceNames.Length > 0 || type.Members.Count > 0 ||
+             type.Methods.Count > 0 || type.EnumValues.Count > 0))
+        {
+            StatusMessage =
+                "Remove members, methods, base types, interfaces, and enum values before changing to an enum.";
+            return;
+        }
+        if (SelectedTypeDeclarationKind != TypeDeclarationKind.Enum && type.EnumValues.Count > 0)
+        {
+            StatusMessage = "Remove enum values before changing to a non-enum type.";
+            return;
+        }
+        if (SelectedTypeDeclarationKind == TypeDeclarationKind.Interface &&
+            (type.Members.Any(member => member.Kind == MemberKind.Field) ||
+             type.Methods.Any(method => method.IsConstructor)))
+        {
+            StatusMessage = "Interfaces cannot contain fields or constructors.";
+            return;
+        }
 
         string oldName = type.Name;
         string oldNamespace = type.Namespace;
         TypeRef? previousBaseType = type.BaseType;
+        TypeDeclarationKind previousDeclarationKind = type.DeclarationKind;
+        TypeRef[] updatedInterfaces = [.. interfaceNames.Select(interfaceName =>
+            _projectTypeResolver.BindIdentity(new TypeRef(interfaceName), namespaceName))];
         TypeRef? updatedBaseType = string.IsNullOrEmpty(baseName)
             ? null
             : _projectTypeResolver.BindIdentity(new TypeRef(baseName), namespaceName);
         bool changed = oldName != name ||
                        oldNamespace != namespaceName ||
-                       previousBaseType != updatedBaseType;
+                       previousBaseType != updatedBaseType ||
+                       previousDeclarationKind != SelectedTypeDeclarationKind ||
+                       !type.Interfaces.SequenceEqual(updatedInterfaces);
         type.Name = name;
         type.Namespace = namespaceName;
+        if (updatedBaseType is null)
+            type.BaseType = null;
+        if (SelectedTypeDeclarationKind == TypeDeclarationKind.Enum)
+            type.ReplaceInterfaces([]);
+        type.DeclarationKind = SelectedTypeDeclarationKind;
         type.BaseType = updatedBaseType;
+        type.ReplaceInterfaces(updatedInterfaces);
         if (oldName != name || oldNamespace != namespaceName)
             RenameTypeReferences(type.Id, oldName, oldNamespace, name, namespaceName);
 
@@ -1717,6 +1942,8 @@ public partial class ProjectViewModel : ObservableObject
             SelectedType = type;
             if (selectedMember is not null && Members.Contains(selectedMember))
                 SelectedMember = selectedMember;
+            if (selectedEnumValue is not null && EnumValues.Contains(selectedEnumValue))
+                SelectedEnumValue = selectedEnumValue;
             if (selectedMethod is not null && Methods.Contains(selectedMethod))
             {
                 SelectedMethod = selectedMethod;
@@ -1730,7 +1957,7 @@ public partial class ProjectViewModel : ObservableObject
         Canvas?.RunValidationPipeline();
         if (changed)
             MarkDirty();
-        StatusMessage = "Class definition updated.";
+        StatusMessage = "Type definition updated.";
     }
 
     [RelayCommand]
@@ -1741,11 +1968,77 @@ public partial class ProjectViewModel : ObservableObject
     private void AddProperty()
         => AddMember(MemberKind.AutoProperty);
 
+    [RelayCommand]
+    private void AddEnumValue()
+    {
+        if (SelectedType?.DeclarationKind != TypeDeclarationKind.Enum)
+        {
+            StatusMessage = "Select an enum declaration before adding a value.";
+            return;
+        }
+
+        string baseName = "Value";
+        string name = baseName;
+        int suffix = 2;
+        while (SelectedType.EnumValues.Any(value => value.Name == name))
+            name = $"{baseName}{suffix++}";
+
+        EnumValueDefinition enumValue = SelectedType.AddEnumValue(name);
+        EnumValues.Add(enumValue);
+        SelectedEnumValue = enumValue;
+        MarkDirty();
+    }
+
+    [RelayCommand]
+    private void DeleteEnumValue()
+    {
+        if (SelectedType is null || SelectedEnumValue is null)
+            return;
+
+        SelectedType.RemoveEnumValue(SelectedEnumValue);
+        EnumValues.Remove(SelectedEnumValue);
+        SelectedEnumValue = EnumValues.FirstOrDefault();
+        MarkDirty();
+    }
+
+    [RelayCommand]
+    private void SaveEnumValue()
+    {
+        if (SelectedType?.DeclarationKind != TypeDeclarationKind.Enum ||
+            SelectedEnumValue is null)
+        {
+            StatusMessage = "Select an enum value before editing it.";
+            return;
+        }
+
+        string name = SelectedEnumValueName.Trim();
+        if (!SyntaxFacts.IsValidIdentifier(name) ||
+            SelectedType.EnumValues.Any(value =>
+                value.Id != SelectedEnumValue.Id && value.Name == name))
+        {
+            StatusMessage = "Enter a valid, unique enum value name.";
+            return;
+        }
+
+        if (SelectedEnumValue.Name == name)
+            return;
+        SelectedEnumValue.Name = name;
+        RefreshCollectionItem(EnumValues, SelectedEnumValue);
+        MarkDirty();
+        StatusMessage = "Enum value updated.";
+    }
+
     private void AddMember(MemberKind kind)
     {
         if (SelectedType is null)
         {
-            StatusMessage = "Select a class before adding a member.";
+            StatusMessage = "Select a type before adding a member.";
+            return;
+        }
+        if (SelectedType.DeclarationKind == TypeDeclarationKind.Enum ||
+            SelectedType.DeclarationKind == TypeDeclarationKind.Interface && kind == MemberKind.Field)
+        {
+            StatusMessage = $"{SelectedType.DeclarationKind} declarations cannot contain {kind} members.";
             return;
         }
 
@@ -1829,7 +2122,12 @@ public partial class ProjectViewModel : ObservableObject
         }
 
         if (!SyntaxFacts.IsValidIdentifier(SelectedMemberName.Trim()) ||
-            !TypeNameValidation.IsValidValueTypeName(SelectedMemberTypeName))
+            !TypeNameValidation.IsValidValueTypeName(SelectedMemberTypeName) ||
+            SelectedType.DeclarationKind == TypeDeclarationKind.Enum ||
+            SelectedType.DeclarationKind == TypeDeclarationKind.Interface &&
+            (SelectedMemberKind == MemberKind.Field ||
+             SelectedMemberIsStatic ||
+             !string.IsNullOrWhiteSpace(SelectedMemberInitializer)))
         {
             StatusMessage = "Enter a valid member name, type, kind, and access modifier.";
             return;
@@ -1876,7 +2174,12 @@ public partial class ProjectViewModel : ObservableObject
     {
         if (SelectedType is null)
         {
-            StatusMessage = "Select a class before adding a method.";
+            StatusMessage = "Select a type before adding a method.";
+            return;
+        }
+        if (SelectedType.DeclarationKind == TypeDeclarationKind.Enum)
+        {
+            StatusMessage = "Enum declarations cannot contain methods.";
             return;
         }
 
@@ -1898,9 +2201,10 @@ public partial class ProjectViewModel : ObservableObject
     [RelayCommand]
     private void AddConstructor()
     {
-        if (SelectedType is null)
+        if (SelectedType is null ||
+            SelectedType.DeclarationKind is not (TypeDeclarationKind.Class or TypeDeclarationKind.Struct))
         {
-            StatusMessage = "Select a class before adding a constructor.";
+            StatusMessage = "Only classes and structs can have constructors.";
             return;
         }
 
@@ -1921,7 +2225,8 @@ public partial class ProjectViewModel : ObservableObject
     {
         if (SelectedType is null || SelectedMethod is null)
             return;
-        if (SelectedType.Methods.Count <= 1)
+        if (SelectedTypeDeclarationKind == TypeDeclarationKind.Class &&
+            SelectedType.Methods.Count <= 1)
         {
             StatusMessage = "A class must retain at least one method or constructor.";
             return;
@@ -1984,7 +2289,10 @@ public partial class ProjectViewModel : ObservableObject
         if ((!SelectedMethodIsConstructor && !SyntaxFacts.IsValidIdentifier(name)) ||
             (SelectedMethodReturnTypeName != "void" &&
              !TypeNameValidation.IsValidValueTypeName(SelectedMethodReturnTypeName)) ||
-            (SelectedMethodIsConstructor && SelectedMethodReturnTypeName != "void"))
+            (SelectedMethodIsConstructor && SelectedMethodReturnTypeName != "void") ||
+            SelectedType.DeclarationKind == TypeDeclarationKind.Enum ||
+            SelectedType.DeclarationKind == TypeDeclarationKind.Interface &&
+            SelectedMethodIsConstructor)
         {
             StatusMessage = "Enter a valid method name, return type, and access modifier. Constructors must return void.";
             return;
@@ -2143,7 +2451,6 @@ public partial class ProjectViewModel : ObservableObject
 
     private void RefreshTypeNames()
     {
-        string selectedNodeType = Canvas?.SelectedNodeTypeName ?? "int";
         HashSet<string> externalTypeNames = new(StringComparer.Ordinal);
         HashSet<string> externalValueTypeNames = new(StringComparer.Ordinal);
         foreach (string assemblyPath in _project.AssemblyReferences)
@@ -2175,16 +2482,18 @@ public partial class ProjectViewModel : ObservableObject
                 : $"{type.Namespace}.{type.Name}";
             elementTypes.Add(typeName);
             foreach (MemberDefinition member in type.Members)
-                elementTypes.Add(member.Type.Name);
+                elementTypes.Add(member.Type.ToString());
             if (type.BaseType is { } baseType)
                 elementTypes.Add(baseType.Name);
+            foreach (TypeRef implementedInterface in type.Interfaces)
+                elementTypes.Add(implementedInterface.ToString());
 
             foreach (MethodGraph method in type.Methods)
             {
                 if (method.ReturnType != TypeRef.Void)
-                    elementTypes.Add(method.ReturnType.Name);
+                    elementTypes.Add(method.ReturnType.ToString());
                 foreach (ParameterDefinition parameter in method.Parameters)
-                    elementTypes.Add(parameter.Type.Name);
+                    elementTypes.Add(parameter.Type.ToString());
                 foreach (GraphNode node in method.Nodes)
                     if (node.Payload is IReferencedTypePayload referenced)
                         foreach (TypeRef referencedType in referenced.ReferencedTypes)
@@ -2205,13 +2514,13 @@ public partial class ProjectViewModel : ObservableObject
             .Where(TypeNameValidation.IsValidValueTypeName)
             .OrderBy(name => name, StringComparer.Ordinal)];
 
-        CollectionElementTypeNames.Clear();
-        foreach (string typeName in elementTypeNames)
-            CollectionElementTypeNames.Add(typeName);
-
         HashSet<string> availableTypes = new(elementTypeNames, StringComparer.Ordinal);
         foreach (string genericTypeName in RoslynSemanticValidator.GetGenericTypeNames(elementTypeNames))
             availableTypes.Add(genericTypeName);
+        foreach (string typeName in availableTypes
+                     .Where(name => !name.EndsWith('?'))
+                     .ToArray())
+            availableTypes.Add($"{typeName}?");
 
         ValueTypeNames.Clear();
         foreach (string typeName in availableTypes.OrderBy(name => name, StringComparer.Ordinal))
@@ -2230,10 +2539,6 @@ public partial class ProjectViewModel : ObservableObject
         foreach (string typeName in ValueTypeNames)
             MethodReturnTypeNames.Add(typeName);
 
-        if (!ValueTypeNames.Contains(selectedNodeType, StringComparer.Ordinal))
-            selectedNodeType = "int";
-        if (Canvas is not null)
-            Canvas.SelectedNodeTypeName = selectedNodeType;
     }
 
     private void RenameTypeReferences(
@@ -2255,22 +2560,27 @@ public partial class ProjectViewModel : ObservableObject
                 return null;
 
             if (type.ProjectTypeId == renamedTypeId)
-                return new TypeRef(
-                    string.Equals(currentNamespace, newNamespace, StringComparison.Ordinal)
+                return type with
+                {
+                    Name = string.Equals(currentNamespace, newNamespace, StringComparison.Ordinal)
                         ? newName
                         : newQualifiedName,
-                    renamedTypeId);
+                    ProjectTypeId = renamedTypeId
+                };
             if (type.ProjectTypeId is not null)
                 return type;
-            if (string.Equals(type.Name, oldQualifiedName, StringComparison.Ordinal))
-                return new TypeRef(newQualifiedName, renamedTypeId);
-            if (string.Equals(type.Name, oldName, StringComparison.Ordinal) &&
+            if (string.Equals(type.Name.TrimEnd('?'), oldQualifiedName, StringComparison.Ordinal))
+                return type with { Name = newQualifiedName, ProjectTypeId = renamedTypeId };
+            if (string.Equals(type.Name.TrimEnd('?'), oldName, StringComparison.Ordinal) &&
                 string.Equals(sourceNamespace, oldNamespace, StringComparison.Ordinal))
             {
-                return new TypeRef(string.Equals(currentNamespace, newNamespace, StringComparison.Ordinal)
-                    ? newName
-                    : newQualifiedName,
-                    renamedTypeId);
+                return type with
+                {
+                    Name = string.Equals(currentNamespace, newNamespace, StringComparison.Ordinal)
+                        ? newName
+                        : newQualifiedName,
+                    ProjectTypeId = renamedTypeId
+                };
             }
             return type;
         }
@@ -2279,6 +2589,8 @@ public partial class ProjectViewModel : ObservableObject
         {
             string sourceNamespace = type.Id == renamedTypeId ? oldNamespace : type.Namespace;
             type.BaseType = RenameForContext(type.BaseType, sourceNamespace, type.Namespace);
+            type.ReplaceInterfaces(type.Interfaces.Select(reference =>
+                RenameForContext(reference, sourceNamespace, type.Namespace) ?? reference));
             foreach (MemberDefinition member in type.Members)
                 member.Type = RenameForContext(member.Type, sourceNamespace, type.Namespace) ?? member.Type;
 
@@ -2530,15 +2842,9 @@ public partial class ProjectViewModel : ObservableObject
 
     public bool ExportSource(string path)
     {
-        if (SelectedType is null)
-        {
-            StatusMessage = "Select a type before exporting source.";
-            return false;
-        }
-
         try
         {
-            BuildExportService.ExportGeneratedSource(SelectedType, path);
+            BuildExportService.ExportGeneratedSource(_project, path);
             StatusMessage = $"Exported generated source to '{path}'.";
             return true;
         }
@@ -2551,13 +2857,7 @@ public partial class ProjectViewModel : ObservableObject
 
     public bool BuildDll(string path)
     {
-        if (SelectedType is null)
-        {
-            StatusMessage = "Select a type before building.";
-            return false;
-        }
-
-        BuildResult result = BuildExportService.BuildDll(SelectedType, path);
+        BuildResult result = BuildExportService.BuildDll(_project, path);
         if (result.Success)
         {
             StatusMessage = $"Built DLL '{result.ArtifactPath}'.";

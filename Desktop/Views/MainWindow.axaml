@@ -73,25 +73,50 @@
                         <TabItem Header="Type">
                             <ScrollViewer>
                                 <StackPanel Spacing="8" Margin="8">
-                                    <TextBlock Text="Class name" />
+                                    <TextBlock Text="Declaration kind" />
+                                    <ComboBox ItemsSource="{Binding TypeDeclarationKindNames}"
+                                              SelectedItem="{Binding SelectedTypeDeclarationKind, Mode=TwoWay}" />
+
+                                    <TextBlock Text="Type name" />
                                     <TextBox Text="{Binding SelectedTypeName, Mode=TwoWay}"
-                                             PlaceholderText="Class name" />
+                                             PlaceholderText="Type name" />
 
                                     <TextBlock Text="Namespace" />
                                     <TextBox Text="{Binding SelectedTypeNamespace, Mode=TwoWay}"
                                              PlaceholderText="Namespace" />
 
-                                    <TextBlock Text="Base type (optional)" />
+                                    <TextBlock Text="Base class (optional; classes only)" />
                                     <TextBox Text="{Binding SelectedTypeBaseName, Mode=TwoWay}"
-                                             PlaceholderText="Base type" />
+                                             PlaceholderText="Base class" />
+
+                                    <TextBlock Text="Interfaces (one type per line)" />
+                                    <TextBox Text="{Binding SelectedTypeInterfaces, Mode=TwoWay}"
+                                             AcceptsReturn="True"
+                                             Height="72"
+                                             PlaceholderText="IFirst&#10;ISecond" />
 
                                     <Button Content="Apply Type"
                                             Command="{Binding SaveTypeCommand}" />
 
-                                    <TextBlock Text="Type for new variables and objects" TextWrapping="Wrap" />
-                                    <ComboBox ItemsSource="{Binding ValueTypeNames}"
-                                              IsEditable="True"
-                                              Text="{Binding Canvas.SelectedNodeTypeName, Mode=TwoWay}" />
+                                    <TextBlock Text="Enum values" />
+                                    <StackPanel Orientation="Horizontal" Spacing="4">
+                                        <Button Content="+ Value" Command="{Binding AddEnumValueCommand}" />
+                                        <Button Content="Remove" Command="{Binding DeleteEnumValueCommand}" />
+                                    </StackPanel>
+                                    <ListBox Height="90"
+                                             ItemsSource="{Binding EnumValues}"
+                                             SelectedItem="{Binding SelectedEnumValue, Mode=TwoWay}">
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <TextBlock Text="{Binding Name}" />
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+                                    <TextBox Text="{Binding SelectedEnumValueName, Mode=TwoWay}"
+                                             PlaceholderText="Enum value name" />
+                                    <Button Content="Apply Enum Value"
+                                            Command="{Binding SaveEnumValueCommand}" />
+
                                 </StackPanel>
                             </ScrollViewer>
                         </TabItem>
@@ -287,7 +312,7 @@
                                  Connections="{Binding Canvas.Edges}"
                                  ViewportLocation="{Binding Canvas.ViewportLocation, Mode=TwoWay}"
                                  ViewportZoom="{Binding Canvas.ViewportZoom, Mode=TwoWay}"
-                                 PendingConnection="{Binding Canvas.PendingConnection}"
+                                 PendingConnection="{Binding $parent[Window].PendingConnection}"
                                  ConnectionCompletedCommand="{Binding Canvas.ConnectPortsCommand}"
                                  RemoveConnectionCommand="{Binding Canvas.DeleteConnectionCommand}"
                                  ContextRequested="Editor_ContextRequested"
@@ -311,9 +336,12 @@
 
                             <MenuItem Header="Variables and Collections"
                                       Foreground="{x:Static vm:NodeVisualPalette.DataHeader}">
-                                <MenuItem x:Name="DeclareVariableMenuItem" Header="Declare Variable" />
-                                <MenuItem x:Name="CreateListMenuItem" Header="Create List" />
-                                <MenuItem x:Name="CreateArrayMenuItem" Header="Create Array" />
+                                <MenuItem Header="Declare Variable"
+                                          Command="{Binding Canvas.AddVariableNodeCommand}" />
+                                <MenuItem Header="Create List"
+                                          Command="{Binding Canvas.AddListNodeCommand}" />
+                                <MenuItem Header="Create Array"
+                                          Command="{Binding Canvas.AddArrayNodeCommand}" />
                                 <MenuItem Header="Get Variable" Command="{Binding Canvas.AddGetVariableNodeCommand}" />
                                 <MenuItem Header="Set Variable" Command="{Binding Canvas.AddSetVariableNodeCommand}" />
                                 <MenuItem Header="Array Access" Command="{Binding Canvas.AddArrayAccessNodeCommand}" />
@@ -454,7 +482,8 @@
                                               CommandParameter="{x:Static model:UnaryOperatorKind.PostDecrement}" />
                                 </MenuItem>
 
-                                <MenuItem x:Name="CastMenuItem" Header="Cast" />
+                                <MenuItem Header="Cast"
+                                          Command="{Binding Canvas.AddCastNodeCommand}" />
                                 <MenuItem Header="Is" Command="{Binding Canvas.AddIsNodeCommand}" />
                                 <MenuItem Header="As" Command="{Binding Canvas.AddAsNodeCommand}" />
 
@@ -471,7 +500,8 @@
                                 <MenuItem Header="Invoke Method" Command="{Binding Canvas.AddInvokeMethodNodeCommand}" />
                                 <MenuItem Header="Member Access" Command="{Binding Canvas.AddMemberAccessNodeCommand}" />
                                 <MenuItem Header="Set Member" Command="{Binding Canvas.AddSetMemberNodeCommand}" />
-                                <MenuItem x:Name="TypeReferenceMenuItem" Header="Type Reference" />
+                                <MenuItem Header="Type Reference"
+                                          Command="{Binding Canvas.AddTypeReferenceNodeCommand}" />
                             </MenuItem>
 
                             <MenuItem Header="Advanced"
@@ -553,6 +583,15 @@
                                                Foreground="#F48771"
                                                TextWrapping="Wrap"
                                                MaxWidth="220" />
+
+                                    <TextBlock Text="{Binding GeneratedCode}"
+                                               IsVisible="{Binding HasGeneratedCode}"
+                                               FontFamily="Cascadia Code, Consolas, monospace"
+                                               FontSize="10"
+                                               Foreground="#9DA7B3"
+                                               TextWrapping="Wrap"
+                                               MaxWidth="220"
+                                               ToolTip.Tip="{Binding GeneratedCode}" />
                                 </StackPanel>
                             </nodes:Node.Content>
 
@@ -613,8 +652,19 @@
                                   FontFamily="Cascadia Code, Consolas, monospace">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
-                                <TextBlock Text="{Binding Text}"
-                                           Foreground="{Binding Color}" />
+                                <ItemsControl ItemsSource="{Binding Segments}">
+                                    <ItemsControl.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <StackPanel Orientation="Horizontal" />
+                                        </ItemsPanelTemplate>
+                                    </ItemsControl.ItemsPanel>
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding Text}"
+                                                       Foreground="{Binding Color}" />
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>
